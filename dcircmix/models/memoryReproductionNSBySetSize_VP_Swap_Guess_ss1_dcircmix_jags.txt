@@ -1,0 +1,35 @@
+# 1-D Orientation Working Memory Variable-Precision Swap + Uniform Guess Model on [0, pi) — Set Size 1 Only
+# (Target + exact 1/pi uniform guess via `jags-circmix::dcircmix_vp`; Gamma precision scale tau)
+
+data {
+  pi <- 3.141592653589793
+}
+
+model {
+  # Identifiability constraints: rotation at mu[1] = 0, reflection at quadrature q_idx (pi/4 = 45 deg)
+  mu[1] <- 0
+  for (j in 2:(q_idx - 1)) {
+    mu_raw[j] ~ dunif(muTruth[j] - pi / 2, muTruth[j] + pi / 2)
+    mu[j] <- mu_raw[j] - pi * round((mu_raw[j] - pi / 2) / pi)
+  }
+  mu_raw[q_idx] ~ dunif(0, pi / 2)
+  mu[q_idx] <- mu_raw[q_idx]
+  for (j in (q_idx + 1):nStimuli) {
+    mu_raw[j] ~ dunif(muTruth[j] - pi / 2, muTruth[j] + pi / 2)
+    mu[j] <- mu_raw[j] - pi * round((mu_raw[j] - pi / 2) / pi)
+  }
+
+  # Characteristic SD (sigma = 1/sqrt(J_bar)) and Gamma precision scale tau
+  sigma ~ dunif(0.001, pi)
+  tau ~ dt(0, 0.0004, 1) T(0, )
+
+  pComp ~ ddirch(c(1, 1))
+  omega[1] <- pComp[1]
+  omega[2] <- pComp[2]
+  pMem   <- pComp[1]
+  pGuess <- pComp[2]
+
+  for (t in 1:nTrials) {
+    y[t] ~ dcircmix_vp(mu[s[t, 1]], sigma, tau, pMem, pGuess, pi)
+  }
+}

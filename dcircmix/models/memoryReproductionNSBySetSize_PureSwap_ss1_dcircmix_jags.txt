@@ -1,0 +1,28 @@
+# 1-D Orientation Working Memory Pure-Swap Model on [0, pi) — Set Size 1 Only
+# (Target-only exact wrapped Normal via `jags-circmix::dcircmix`; NO ones trick)
+
+data {
+  pi   <- 3.141592653589793
+  one  <- 1.0
+  zero <- 0.0
+}
+
+model {
+  mu[1] <- 0
+  for (j in 2:(q_idx - 1)) {
+    mu_raw[j] ~ dunif(muTruth[j] - pi / 2, muTruth[j] + pi / 2)
+    mu[j] <- mu_raw[j] - pi * round((mu_raw[j] - pi / 2) / pi)
+  }
+  mu_raw[q_idx] ~ dunif(0, pi / 2)
+  mu[q_idx] <- mu_raw[q_idx]
+  for (j in (q_idx + 1):nStimuli) {
+    mu_raw[j] ~ dunif(muTruth[j] - pi / 2, muTruth[j] + pi / 2)
+    mu[j] <- mu_raw[j] - pi * round((mu_raw[j] - pi / 2) / pi)
+  }
+
+  sigma ~ dunif(0.001, pi)
+
+  for (t in 1:nTrials) {
+    y[t] ~ dcircmix(mu[s[t, 1]], sigma, one, zero, pi)
+  }
+}

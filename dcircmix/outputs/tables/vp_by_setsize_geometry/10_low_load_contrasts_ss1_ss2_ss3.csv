@@ -1,0 +1,6 @@
+Metric,Diff_SS2_m_SS1,P_SS2_gt_SS1,Diff_SS3_m_SS1,P_SS3_gt_SS1
+Cardinal repulsion a4 (deg),"-1.924 [-2.845, -1.039]",0,"-0.625 [-1.814, +0.615]",0.1635
+Oblique clustering C4 (-mean cos 4mu),"-0.077 [-0.109, -0.044]",0,"-0.037 [-0.078, +0.006]",0.045
+Mean dist. to oblique (deg; lower = tighter),"+1.493 [+0.878, +2.131]",1,"+0.823 [+0.019, +1.620]",0.9775
+Local oblique slope (lower = tighter cluster),"+0.128 [-0.025, +0.275]",0.9565,"+0.073 [-0.124, +0.271]",0.774
+Local cardinal slope (higher = stronger repulsion),"-0.154 [-0.270, -0.043]",0.0055,"-0.070 [-0.223, +0.070]",0.1665

@@ -1,0 +1,39 @@
+# 1-D Orientation Working Memory Variable-Precision Target-Only Model (VP x No-Swap x No-Guess)
+# on [0, pi) across Set Sizes 1 to 6 (van den Berg et al., 2012, 2014 VP-A; `jags-circmix::dcircmix_vp`)
+#
+# Precision J = 1 / sigma_t^2 ~ Gamma(mean = 1 / sigma[k]^2, scale = tau) with shared tau across
+# set sizes, analytically marginalized to exact wrapped Student-t(mu, sigma[k], nu_k = 2/(sigma[k]^2 * tau)).
+# Strictly prior-compatible nested submodel of the 2 x 2 x 2 factorial cube (pSwap = 0, pGuess = 0).
+
+data {
+  pi   <- 3.141592653589793
+  one  <- 1.0
+  zero <- 0.0
+}
+
+model {
+  # Identifiability constraints: rotation at mu[1] = 0, reflection at quadrature q_idx (pi/4 = 45 deg)
+  mu[1] <- 0
+  for (j in 2:(q_idx - 1)) {
+    mu_raw[j] ~ dunif(muTruth[j] - pi / 2, muTruth[j] + pi / 2)
+    mu[j] <- mu_raw[j] - pi * round((mu_raw[j] - pi / 2) / pi)
+  }
+  mu_raw[q_idx] ~ dunif(0, pi / 2)
+  mu[q_idx] <- mu_raw[q_idx]
+  for (j in (q_idx + 1):nStimuli) {
+    mu_raw[j] ~ dunif(muTruth[j] - pi / 2, muTruth[j] + pi / 2)
+    mu[j] <- mu_raw[j] - pi * round((mu_raw[j] - pi / 2) / pi)
+  }
+
+  # Set-size-specific characteristic SD (sigma[k] = 1/sqrt(J_bar[k])) and shared Gamma scale tau
+  for (k in 1:6) {
+    sigma[k] ~ dunif(0.001, pi)
+  }
+  # Weakly informative half-Cauchy(scale = 50 rad^-2) prior on tau (positive density at tau = 0)
+  tau ~ dt(0, 0.0004, 1) T(0, )
+
+  # Target-only exact wrapped Student-t likelihood across all trials
+  for (t in 1:nTrials) {
+    y[t] ~ dcircmix_vp(mu[s[t, 1]], sigma[setSize[t]], tau, one, zero, pi)
+  }
+}

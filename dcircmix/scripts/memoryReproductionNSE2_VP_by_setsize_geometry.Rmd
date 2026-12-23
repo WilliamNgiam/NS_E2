@@ -1,0 +1,1036 @@
+---
+title: "NS_E2 Masked-Gabor Orientation Working Memory: Does Representational Geometry Change Across Set Size? (Variable-Precision Swap + Guess Analysis)"
+author: "William XQ Ngiam"
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+knit: (function(input, encoding = "UTF-8") rmarkdown::render(input, encoding = encoding, output_dir = here::here("dcircmix", "outputs", "knits"), envir = new.env(parent = globalenv())))
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 10.5,
+  fig.height = 6.5,
+  dpi = 150
+)
+
+library(here)
+library(tidyverse)
+library(coda)
+library(rjags)
+library(loo)
+library(patchwork)
+library(svglite)
+
+here::i_am("dcircmix/scripts/memoryReproductionNSE2_VP_by_setsize_geometry.Rmd")
+source(here::here("dcircmix", "scripts", "factorial_2x2x2_helpers.R"))
+ensure_circmix_module()
+
+# Analysis configuration
+use_cached_mcmc <- TRUE
+n_ll_draws      <- 1000L   # draws per model for PSIS-LOO / WAIC / exact deviance check
+n_geom_draws    <- 2000L   # posterior draws per set size for categorical clustering trends
+n_ppc_draws     <- 40L     # generative PPC draws per set size for response-density checks
+
+mcmc_dir <- here::here("dcircmix", "outputs", "mcmc")
+fig_dir  <- here::here("dcircmix", "outputs", "figures", "vp_by_setsize_geometry")
+tab_dir  <- here::here("dcircmix", "outputs", "tables",  "vp_by_setsize_geometry")
+dir.create(fig_dir, showWarnings = FALSE, recursive = TRUE)
+dir.create(tab_dir, showWarnings = FALSE, recursive = TRUE)
+
+save_fig <- function(plot_obj, stem, width = 10.5, height = 6.5) {
+  ggsave(file.path(fig_dir, paste0(stem, ".png")), plot_obj, width = width, height = height, dpi = 300, bg = "white")
+  ggsave(file.path(fig_dir, paste0(stem, ".svg")), plot_obj, device = svglite::svglite, width = width, height = height, bg = "white")
+}
+
+extract_loo_cmp_df <- function(cmp_obj) {
+  if (is.data.frame(cmp_obj) && "model" %in% names(cmp_obj)) {
+    as_tibble(cmp_obj)
+  } else {
+    as_tibble(as.data.frame(cmp_obj), rownames = "model")
+  }
+}
+
+set.seed(20261211L)
+```
+
+## Overview & Scientific Question
+
+This report tests whether **latent orientation representational geometry ($\mu_{1:72}$)** changes systematically with visual working memory load (**Set Sizes 1 to 6**) in **NS_E2** (masked orientation Gabor gratings designed to eliminate aftereffects and bring low-set-size performance off ceiling), using the full encompassing **Variable-Precision Swap + Uniform Guess (`VP / Swap / Guess`)** model (`jags-circmix::dcircmix_vp`) pooled across all 5 NS_E2 participants (`BB`, `EM`, `MB`, `NS`, `WN`; $500$ trials/SS per subject = **$2{,}500$ trials per set size**; **$15{,}000$ total trials**):
+
+$$J_t = \frac{1}{\sigma_t^2} \sim \operatorname{Gamma}\!\left(\text{mean} = \frac{1}{\sigma_k^2},\; \text{scale} = \tau_k\right), \qquad y_t \sim \left(1 - p_{\text{Guess},k}\right) \sum_{m=1}^{k} \tilde{\omega}_{k,m}\, \operatorname{WT}\!\left(\mu^{(k)}_{s_{t,m}},\, \sigma_k,\, \nu_k\right) + \frac{p_{\text{Guess},k}}{\pi},$$
+
+where $\nu_k = 2 / (\sigma_k^2 \tau_k)$ and each set size $k \in \{1,\dots,6\}$ estimates its own 72-bin orientation geometry $\mu^{(k)}_{1:72}$ alongside $\sigma_k$, $\tau_k$, $p_{\text{Mem},k}$, $p_{\text{Swap},k}$, and $p_{\text{Guess},k}$.
+
+**Key methodological choices:**
+
+1. **MAP Point Estimates for $\mu^{(k)}_{1:72}$:** Rather than plotting posterior medians or means, every bin center in the geometry displays uses the **Maximum A Posteriori (MAP)** mode of the marginal circular posterior $p(\mu^{(k)}_j \mid y)$ alongside **95% circular Highest Posterior Density (HPD) credible intervals** (which naturally enclose the MAP even when a bin posterior is skewed near a cardinal repulsion boundary). We also compare MAP directly against circular medians to diagnose any posterior skewness.
+2. **Categorical Bias & Clustering Hypothesis:** Under load-dependent categorical responding, increasing set size should produce stronger repulsion away from the cardinal boundaries ($0^\circ, 90^\circ, 180^\circ$) and tighter attraction/clustering toward the oblique category centers ($45^\circ, 135^\circ$) — manifesting as:
+   - Larger cardinal-repulsion harmonic amplitude $a_4$ ($\Delta\mu(\theta) \approx a_4 \sin(4\theta)$),
+   - Larger RMS angular warping,
+   - Higher anchor-free oblique clustering index $C_4 = -\frac{1}{72}\sum_{j=1}^{72} \cos(4\mu_j)$ and smaller mean angular distance from $\mu_j$ to the nearest oblique ($45^\circ/135^\circ$, physical uniform baseline $= 22.50^\circ$),
+   - Flatter local slope $d\mu/d\theta < 1$ around oblique attractors ($45^\circ \pm 15^\circ, 135^\circ \pm 15^\circ$) paired with steeper local slope $d\mu/d\theta > 1$ across cardinal boundaries ($0^\circ \pm 15^\circ, 90^\circ \pm 15^\circ$).
+3. **2 × 2 Model Comparison Benchmark:** We compare the 6 independent **By-Set-Size `VP / Swap / Guess`** fits against the **Pooled `VP / Swap / Guess`** (shared $\mu_{1:72}$, shared $\tau$), **By-Set-Size `EP / Swap / Guess`** (fixed precision), and **Pooled `EP / Swap / Guess`** on the exact same $15{,}000$ trials.
+
+---
+
+## Part 1: Data Coverage, Model Loading, & MCMC Diagnostics
+
+```{r load-models-and-audit}
+dobj <- load_ns_factorial_data()
+
+# Bin coverage audit per set size (2,500 trials/SS across 72 physical 2.5-deg bins)
+bin_audit_tbl <- purrr::map_dfr(1:6, function(k) {
+  blk <- dobj$ss_blocks[[k]]
+  cnt <- tabulate(blk$s[, 1L], nbins = N_STIMULI)
+  # Empirical response clustering C4_resp = -mean(cos(4 * y))
+  emp_c4_resp <- -mean(cos(4 * blk$y))
+  rad2 <- blk$error_deg * pi / 90
+  R    <- sqrt(mean(cos(rad2))^2 + mean(sin(rad2))^2)
+  tibble(
+    SetSize        = k,
+    Trials         = blk$nTrials,
+    Min_Bin_N      = min(cnt),
+    Med_Bin_N      = median(cnt),
+    Max_Bin_N      = max(cnt),
+    CircSD_deg     = sqrt(-2 * log(max(R, 1e-12))) * 90 / pi,
+    Emp_Resp_C4    = emp_c4_resp
+  )
+})
+readr::write_csv(bin_audit_tbl, file.path(tab_dir, "01_data_bin_coverage_by_setsize.csv"))
+
+knitr::kable(
+  bin_audit_tbl %>% mutate(across(c(CircSD_deg, Emp_Resp_C4), ~ round(.x, 3))),
+  caption = "Pooled NS_E2 Trial & Bin Coverage per Set Size (72 Physical Orientation Bins; Emp_Resp_C4 = -mean(cos(4*y)), > 0 = Oblique Clustering, < 0 = Cardinal Clustering)"
+)
+
+# Specs for By-Set-Size VP / Swap / Guess, By-Set-Size EP / Swap / Guess, and Pooled benchmarks
+specs_byss_vp <- get_byss_swap_guess_specs(dobj, is_vp = TRUE,  cfg = CFG_BYSS)
+specs_byss_ep <- get_byss_swap_guess_specs(dobj, is_vp = FALSE, cfg = CFG_BYSS)
+specs_pooled  <- get_factorial_2x2x2_specs(dobj)
+
+# Load (or fit if missing) all 6 By-Set-Size VP / Swap / Guess models
+fit_byss_vp <- lapply(1:6, function(k) {
+  res <- run_or_load_factorial_model(specs_byss_vp[[k]], mcmc_dir = mcmc_dir, use_cached_mcmc = use_cached_mcmc)
+  res$mcmc <- unwrap_mu_mcmc(res$mcmc)
+  res
+})
+names(fit_byss_vp) <- paste0("ss", 1:6)
+
+# Load hash-verified existing By-Set-Size EP / Swap / Guess & Pooled benchmarks
+fit_byss_ep <- lapply(1:6, function(k) {
+  res <- run_or_load_factorial_model(specs_byss_ep[[k]], mcmc_dir = mcmc_dir, use_cached_mcmc = TRUE)
+  res$mcmc <- unwrap_mu_mcmc(res$mcmc)
+  res
+})
+names(fit_byss_ep) <- paste0("ss", 1:6)
+
+fit_pooled_vp <- run_or_load_factorial_model(specs_pooled$VP_Swap_Guess, mcmc_dir = mcmc_dir, use_cached_mcmc = TRUE)
+fit_pooled_vp$mcmc <- unwrap_mu_mcmc(fit_pooled_vp$mcmc)
+
+fit_pooled_ep <- run_or_load_factorial_model(specs_pooled$EP_Swap_Guess, mcmc_dir = mcmc_dir, use_cached_mcmc = TRUE)
+fit_pooled_ep$mcmc <- unwrap_mu_mcmc(fit_pooled_ep$mcmc)
+
+# Convergence summary for the 6 By-Set-Size VP fits + Pooled VP reference
+conv_tbl <- bind_rows(
+  purrr::map_dfr(1:6, function(k) {
+    summarize_convergence(fit_byss_vp[[k]]$mcmc, sprintf("By-SS %d: VP / Swap / Guess", k)) %>%
+      mutate(Elapsed_Min = fit_byss_vp[[k]]$elapsed_sec / 60, From_Cache = fit_byss_vp[[k]]$from_cache)
+  }),
+  summarize_convergence(fit_pooled_vp$mcmc, "Pooled (SS1-6): VP / Swap / Guess") %>%
+    mutate(Elapsed_Min = fit_pooled_vp$elapsed_sec / 60, From_Cache = fit_pooled_vp$from_cache)
+)
+readr::write_csv(conv_tbl, file.path(tab_dir, "02_convergence_byss_vp.csv"))
+
+knitr::kable(
+  conv_tbl %>% mutate(Max_Rhat = round(Max_Rhat, 4), Min_ESS = round(Min_ESS, 0), Elapsed_Min = round(Elapsed_Min, 1)),
+  caption = "MCMC Convergence Diagnostics Across All 6 By-Set-Size VP / Swap / Guess Fits and Pooled VP Reference"
+)
+```
+
+---
+
+## Part 2: Formal Model Comparison — Shared vs. Set-Size-Specific Geometry (2 × 2)
+
+```{r model-comparison-2x2, warning = FALSE}
+# Exact pointwise log-likelihood mirrors
+ev_byss_vp <- lapply(1:6, function(k) {
+  eval_byss_model_loglik(fit_byss_vp[[k]]$mcmc, specs_byss_vp[[k]], dobj$ss_blocks[[k]], n_draws = n_ll_draws)
+})
+ev_byss_ep <- lapply(1:6, function(k) {
+  eval_byss_model_loglik(fit_byss_ep[[k]]$mcmc, specs_byss_ep[[k]], dobj$ss_blocks[[k]], n_draws = n_ll_draws)
+})
+ev_pooled_vp <- eval_factorial_model_loglik(fit_pooled_vp$mcmc, specs_pooled$VP_Swap_Guess, dobj$ss_blocks, n_draws = n_ll_draws)
+ev_pooled_ep <- eval_factorial_model_loglik(fit_pooled_ep$mcmc, specs_pooled$EP_Swap_Guess, dobj$ss_blocks, n_draws = n_ll_draws)
+
+# Exact deviance mirror check
+dev_chk_tbl <- bind_rows(
+  purrr::map_dfr(1:6, function(k) {
+    dj <- ev_byss_vp[[k]]$draws[, "deviance"]
+    dr <- -2 * rowSums(ev_byss_vp[[k]]$log_lik)
+    tibble(Model = sprintf("By-SS %d: VP / Swap / Guess", k),
+           Mean_Dev_JAGS = mean(dj), Mean_Dev_R = mean(dr), Max_Abs_Diff = max(abs(dj - dr)))
+  }),
+  tibble(
+    Model = "Pooled: VP / Swap / Guess",
+    Mean_Dev_JAGS = mean(ev_pooled_vp$draws[, "deviance"]),
+    Mean_Dev_R    = mean(-2 * rowSums(ev_pooled_vp$log_lik)),
+    Max_Abs_Diff  = max(abs(ev_pooled_vp$draws[, "deviance"] - (-2 * rowSums(ev_pooled_vp$log_lik))))
+  )
+)
+cat(sprintf("Exactness verification across all By-SS VP + Pooled VP fits: max |Dev_JAGS - Dev_R| = %.2e\n",
+            max(dev_chk_tbl$Max_Abs_Diff)))
+
+# PSIS-LOO & WAIC across all 18,000 trials (set-size-wise + combined)
+compute_loo_waic <- function(ll_mat, chain_id) {
+  col_max  <- apply(ll_mat, 2L, max)
+  lik_norm <- exp(sweep(ll_mat, 2L, col_max, "-"))
+  r_eff    <- loo::relative_eff(lik_norm, chain_id = chain_id, cores = min(4L, parallel::detectCores()))
+  list(
+    loo  = loo::loo(ll_mat, r_eff = r_eff, cores = min(4L, parallel::detectCores())),
+    waic = loo::waic(ll_mat)
+  )
+}
+
+ic_byss_vp_k <- lapply(1:6, function(k) compute_loo_waic(ev_byss_vp[[k]]$log_lik, ev_byss_vp[[k]]$chain_id))
+ic_byss_ep_k <- lapply(1:6, function(k) compute_loo_waic(ev_byss_ep[[k]]$log_lik, ev_byss_ep[[k]]$chain_id))
+
+ic_pooled_vp <- compute_loo_waic(ev_pooled_vp$log_lik, ev_pooled_vp$chain_id)
+ic_pooled_ep <- compute_loo_waic(ev_pooled_ep$log_lik, ev_pooled_ep$chain_id)
+ic_byss_vp   <- compute_loo_waic(do.call(cbind, lapply(ev_byss_vp, `[[`, "log_lik")), ev_byss_vp[[1]]$chain_id)
+ic_byss_ep   <- compute_loo_waic(do.call(cbind, lapply(ev_byss_ep, `[[`, "log_lik")), ev_byss_ep[[1]]$chain_id)
+
+# DIC summaries (summed over 6 independent set sizes for By-SS)
+dic_byss_vp_k <- lapply(1:6, function(k) {
+  compute_dic_summary(
+    fit_byss_vp[[k]]$mcmc,
+    eval_D_at_posterior_mean_byss(fit_byss_vp[[k]]$mcmc, specs_byss_vp[[k]], dobj$ss_blocks[[k]]),
+    sprintf("By-SS %d VP", k)
+  )
+})
+dic_byss_ep_k <- lapply(1:6, function(k) {
+  compute_dic_summary(
+    fit_byss_ep[[k]]$mcmc,
+    eval_D_at_posterior_mean_byss(fit_byss_ep[[k]]$mcmc, specs_byss_ep[[k]], dobj$ss_blocks[[k]]),
+    sprintf("By-SS %d EP", k)
+  )
+})
+dic_pooled_vp <- compute_dic_summary(
+  fit_pooled_vp$mcmc,
+  eval_D_at_posterior_mean_factorial(fit_pooled_vp$mcmc, specs_pooled$VP_Swap_Guess, dobj$ss_blocks),
+  "Pooled VP / Swap / Guess"
+)
+dic_pooled_ep <- compute_dic_summary(
+  fit_pooled_ep$mcmc,
+  eval_D_at_posterior_mean_factorial(fit_pooled_ep$mcmc, specs_pooled$EP_Swap_Guess, dobj$ss_blocks),
+  "Pooled EP / Swap / Guess"
+)
+
+loo_list_2x2 <- list(
+  BySS_VP_Swap_Guess   = ic_byss_vp$loo,
+  Pooled_VP_Swap_Guess = ic_pooled_vp$loo,
+  BySS_EP_Swap_Guess   = ic_byss_ep$loo,
+  Pooled_EP_Swap_Guess = ic_pooled_ep$loo
+)
+cmp_2x2_df <- extract_loo_cmp_df(loo::loo_compare(loo_list_2x2))
+
+ic_meta <- tibble(
+  model = c("BySS_VP_Swap_Guess", "Pooled_VP_Swap_Guess", "BySS_EP_Swap_Guess", "Pooled_EP_Swap_Guess"),
+  Label = c("By-Set-Size: VP / Swap / Guess (free mu_k, tau_k)",
+            "Pooled: VP / Swap / Guess (shared mu, tau)",
+            "By-Set-Size: EP / Swap / Guess (free mu_k)",
+            "Pooled: EP / Swap / Guess (shared mu)"),
+  ELPD_LOO = c(ic_byss_vp$loo$estimates["elpd_loo", "Estimate"],
+               ic_pooled_vp$loo$estimates["elpd_loo", "Estimate"],
+               ic_byss_ep$loo$estimates["elpd_loo", "Estimate"],
+               ic_pooled_ep$loo$estimates["elpd_loo", "Estimate"]),
+  p_LOO    = c(ic_byss_vp$loo$estimates["p_loo", "Estimate"],
+               ic_pooled_vp$loo$estimates["p_loo", "Estimate"],
+               ic_byss_ep$loo$estimates["p_loo", "Estimate"],
+               ic_pooled_ep$loo$estimates["p_loo", "Estimate"]),
+  WAIC     = c(ic_byss_vp$waic$estimates["waic", "Estimate"],
+               ic_pooled_vp$waic$estimates["waic", "Estimate"],
+               ic_byss_ep$waic$estimates["waic", "Estimate"],
+               ic_pooled_ep$waic$estimates["waic", "Estimate"]),
+  DIC_Spieg = c(sum(vapply(dic_byss_vp_k, `[[`, numeric(1L), "DIC_Spieg")),
+                dic_pooled_vp$DIC_Spieg,
+                sum(vapply(dic_byss_ep_k, `[[`, numeric(1L), "DIC_Spieg")),
+                dic_pooled_ep$DIC_Spieg),
+  Pareto_k_gt_0.7 = c(sum(ic_byss_vp$loo$diagnostics$pareto_k > 0.7),
+                      sum(ic_pooled_vp$loo$diagnostics$pareto_k > 0.7),
+                      sum(ic_byss_ep$loo$diagnostics$pareto_k > 0.7),
+                      sum(ic_pooled_ep$loo$diagnostics$pareto_k > 0.7))
+)
+
+ic_2x2_tbl <- cmp_2x2_df %>%
+  select(model, dELPD_vs_Best = elpd_diff, SE_diff = se_diff) %>%
+  left_join(ic_meta, by = "model") %>%
+  select(Label, ELPD_LOO, dELPD_vs_Best, SE_diff, p_LOO, WAIC, DIC_Spieg, Pareto_k_gt_0.7)
+readr::write_csv(ic_2x2_tbl, file.path(tab_dir, "03_model_comparison_shared_vs_byss.csv"))
+
+knitr::kable(
+  ic_2x2_tbl %>% mutate(across(c(ELPD_LOO, dELPD_vs_Best, SE_diff, p_LOO, WAIC, DIC_Spieg), ~ round(.x, 2))),
+  caption = sprintf("2 x 2 Information Criteria Summary Across All %s Trials (Shared vs. By-Set-Size Geometry x Fixed EP vs. Variable VP)",
+                    scales::comma(dobj$nTrials_total))
+)
+
+# Per-set-size breakdown of By-SS minus Pooled ELPD (under VP and EP)
+per_ss_elpd_tbl <- purrr::map_dfr(1:6, function(k) {
+  idx_k <- which(dobj$ss_trial_vec == k)
+  d_vp  <- ic_byss_vp_k[[k]]$loo$pointwise[, "elpd_loo"] - ic_pooled_vp$loo$pointwise[idx_k, "elpd_loo"]
+  d_ep  <- ic_byss_ep_k[[k]]$loo$pointwise[, "elpd_loo"] - ic_pooled_ep$loo$pointwise[idx_k, "elpd_loo"]
+  d_vve <- ic_byss_vp_k[[k]]$loo$pointwise[, "elpd_loo"] - ic_byss_ep_k[[k]]$loo$pointwise[, "elpd_loo"]
+  tibble(
+    SetSize             = k,
+    VP_BySS_m_Pool      = sum(d_vp),
+    VP_SE               = sqrt(length(d_vp) * var(d_vp)),
+    VP_z                = VP_BySS_m_Pool / VP_SE,
+    EP_BySS_m_Pool      = sum(d_ep),
+    EP_SE               = sqrt(length(d_ep) * var(d_ep)),
+    EP_z                = EP_BySS_m_Pool / EP_SE,
+    BySS_VP_m_EP        = sum(d_vve),
+    BySS_VP_m_EP_z      = BySS_VP_m_EP / sqrt(length(d_vve) * var(d_vve)),
+    p_LOO_BySS_VP       = ic_byss_vp_k[[k]]$loo$estimates["p_loo", "Estimate"]
+  )
+})
+readr::write_csv(per_ss_elpd_tbl, file.path(tab_dir, "04_per_setsize_elpd_breakdown.csv"))
+
+knitr::kable(
+  per_ss_elpd_tbl %>% mutate(across(-SetSize, ~ round(.x, 2))),
+  caption = "Per-Set-Size Paired PSIS-LOO Breakdown: By-Set-Size Minus Pooled Geometry (Positive = Favors Set-Size-Specific Geometry)"
+)
+```
+
+---
+
+## Part 3: Representational Geometry Across Set Sizes (MAP Estimates & 95% Circular Credible Intervals)
+
+### 3A. Physical vs. Psychological Orientation $\mu$ Separately for Each Set Size (MAP + 95% HPD Credible Intervals)
+
+```{r geom-summaries-and-fig1, fig.width = 11.2, fig.height = 7.6}
+geom_byss_vp <- purrr::map_dfr(1:6, function(k) {
+  summarize_mu_geometry(fit_byss_vp[[k]]$mcmc, sprintf("Set Size %d", k)) %>%
+    mutate(setsize = k, Family = "VP / Swap / Guess")
+})
+geom_byss_ep <- purrr::map_dfr(1:6, function(k) {
+  summarize_mu_geometry(fit_byss_ep[[k]]$mcmc, sprintf("Set Size %d", k)) %>%
+    mutate(setsize = k, Family = "EP / Swap / Guess")
+})
+geom_pooled_vp <- summarize_mu_geometry(fit_pooled_vp$mcmc, "Pooled (SS1-6)") %>%
+  mutate(setsize = 0L, Family = "VP / Swap / Guess (Pooled)")
+
+readr::write_csv(geom_byss_vp, file.path(tab_dir, "05_geometry_72bins_byss_vp_map.csv"))
+
+# Helper: split 95% circular HPD intervals wrapping across 0/180 deg into [0, hi] and [lo, 180]
+build_wrapped_ci_deg <- function(df, lo_col = "hpd_low_deg", hi_col = "hpd_high_deg") {
+  lo_v <- df[[lo_col]]
+  hi_v <- df[[hi_col]]
+  df$.lo <- lo_v
+  df$.hi <- hi_v
+  bind_rows(
+    df %>% filter(idx > 1L, .lo <= .hi) %>%
+      transmute(idx, setsize, setsize_lbl, phys_deg, y_start = .lo, y_end = .hi),
+    df %>% filter(idx > 1L, .lo > .hi) %>%
+      transmute(idx, setsize, setsize_lbl, phys_deg, y_start = 0.0, y_end = .hi),
+    df %>% filter(idx > 1L, .lo > .hi) %>%
+      transmute(idx, setsize, setsize_lbl, phys_deg, y_start = .lo, y_end = 180.0)
+  )
+}
+
+deg_breaks <- c(0, 45, 90, 135, 180)
+deg_labels <- c("0\u00b0", "45\u00b0", "90\u00b0", "135\u00b0", "180\u00b0")
+
+df_phys_psych <- geom_byss_vp %>%
+  mutate(
+    setsize_lbl  = factor(paste("Set Size", setsize), levels = paste("Set Size", 1:6)),
+    map_unw_deg  = phys_deg + warp_map_deg,
+    hpd_lo_unw   = phys_deg + warp_hpd_lo_deg,
+    hpd_hi_unw   = phys_deg + warp_hpd_hi_deg
+  )
+
+# Figure 1: Physical vs. Psychological Orientation (MAP + 95% Circular HPD CrI) per Set Size
+# Plotted continuously unwrapped near 0/180 deg so bins wrapping past 180 deg (= 0 deg) stay contiguous
+p_phys_psych_vp <- ggplot(df_phys_psych, aes(x = phys_deg)) +
+  geom_vline(xintercept = c(45, 135), linetype = "dotted", colour = "grey80", linewidth = 0.45) +
+  geom_hline(yintercept = c(0, 45, 135, 180), linetype = "dotted", colour = "grey82", linewidth = 0.42) +
+  geom_vline(xintercept = 90, linetype = "dotdash", colour = "grey75", linewidth = 0.45) +
+  geom_abline(slope = 1, intercept = 0, colour = "#D55E00", linetype = "dashed", linewidth = 0.55) +
+  geom_linerange(
+    data = df_phys_psych %>% filter(idx > 1L),
+    aes(ymin = hpd_lo_unw, ymax = hpd_hi_unw),
+    colour = "#0072B2", linewidth = 0.48, alpha = 0.85
+  ) +
+  geom_point(aes(y = map_unw_deg), colour = "#005587", size = 1.25) +
+  facet_wrap(~ setsize_lbl, nrow = 2, ncol = 3) +
+  scale_x_continuous(breaks = deg_breaks, labels = deg_labels) +
+  scale_y_continuous(breaks = deg_breaks, labels = deg_labels) +
+  coord_fixed(xlim = c(0, 180), ylim = c(-6, 186)) +
+  labs(
+    title    = bquote("NS_E2 VP / Swap / Guess: Physical vs. Psychological Orientation" ~ mu ~ "(MAP & 95% Circular HPD CrI)"),
+    subtitle = "Points: posterior MAP (\u03bc) | Bars: 95% circular HPD CrI (continuous across 0\u00b0\u2261180\u00b0) | Dashed orange: y = x | Dotted: 45\u00b0/135\u00b0 obliques",
+    x = "Physical orientation (deg)",
+    y = "Psychological orientation \u03bc (deg)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(panel.spacing = unit(1.0, "lines"))
+
+print(p_phys_psych_vp)
+save_fig(p_phys_psych_vp, "01_vp_byss_phys_vs_psych_map_ci", width = 11.2, height = 7.6)
+```
+
+### 3B. Overlaid Angular Displacement of MAP $\mu$ Center From Physical Orientation Across Set Sizes 1–6
+
+```{r fig2-overlaid-displacement-map, fig.width = 11.2, fig.height = 6.2}
+ss_pal <- viridisLite::plasma(6, begin = 0.06, end = 0.88)
+names(ss_pal) <- paste("Set Size", 1:6)
+
+df_disp_overlay <- geom_byss_vp %>%
+  mutate(SS_Factor = factor(paste("Set Size", setsize), levels = paste("Set Size", 1:6)))
+
+# Figure 2: Single-panel overlaid MAP angular displacement line graph across all 6 set sizes
+p_disp_overlay <- ggplot(df_disp_overlay, aes(x = phys_deg, y = warp_map_deg, colour = SS_Factor)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey45", linewidth = 0.55) +
+  geom_vline(xintercept = c(0, 90, 180), linetype = "dotdash", colour = "grey72", linewidth = 0.5) +
+  geom_vline(xintercept = c(45, 135), linetype = "dotted", colour = "grey78", linewidth = 0.55) +
+  geom_line(linewidth = 0.85, alpha = 0.90) +
+  geom_point(size = 1.25, alpha = 0.82) +
+  annotate("text", x = 45,  y = Inf, label = "45\u00b0 oblique",  vjust = 1.6, size = 3.1, colour = "grey40") +
+  annotate("text", x = 90,  y = Inf, label = "90\u00b0 cardinal", vjust = 1.6, size = 3.1, colour = "grey40") +
+  annotate("text", x = 135, y = Inf, label = "135\u00b0 oblique", vjust = 1.6, size = 3.1, colour = "grey40") +
+  scale_x_continuous(breaks = seq(0, 180, by = 30), labels = paste0(seq(0, 180, by = 30), "\u00b0")) +
+  scale_colour_manual(values = ss_pal, name = "Memory Load") +
+  guides(colour = guide_legend(nrow = 1, override.aes = list(linewidth = 1.4, size = 2.2))) +
+  labs(
+    title    = bquote("NS_E2 Angular Displacement of MAP" ~ mu ~ "Center From Physical Orientation Across Set Sizes 1–6"),
+    subtitle = sprintf("VP / Swap / Guess pooled across %d participants (%s trials/SS) | Positive = clockwise shift, Negative = counter-clockwise shift",
+                       dobj$n_subjects, scales::comma(dobj$ss_blocks$ss1$nTrials)),
+    x = "Physical orientation (deg)",
+    y = bquote("Angular displacement" ~ Delta * mu[MAP] ~ "(deg)")
+  ) +
+  theme_minimal(base_size = 11.5) +
+  theme(legend.position = "bottom")
+
+print(p_disp_overlay)
+save_fig(p_disp_overlay, "02_vp_byss_angular_displacement_map", width = 11.2, height = 6.2)
+
+# Figure 2b: Faceted MAP displacement with 95% HPD ribbons + Pooled VP reference curve
+pool_ref_overlay <- purrr::map_dfr(1:6, function(k) {
+  geom_pooled_vp %>% mutate(setsize = k, SS_Factor = factor(paste("Set Size", k), levels = paste("Set Size", 1:6)))
+})
+
+p_disp_ribbon <- ggplot(df_disp_overlay, aes(x = phys_deg, y = warp_map_deg)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50", linewidth = 0.45) +
+  geom_vline(xintercept = c(45, 90, 135), linetype = "dotted", colour = "grey80", linewidth = 0.45) +
+  geom_ribbon(aes(ymin = warp_hpd_lo_deg, ymax = warp_hpd_hi_deg, fill = SS_Factor), alpha = 0.22) +
+  geom_line(data = pool_ref_overlay, aes(x = phys_deg, y = warp_map_deg),
+            colour = "grey35", linetype = "dashed", linewidth = 0.65) +
+  geom_line(aes(colour = SS_Factor), linewidth = 0.82) +
+  facet_wrap(~ SS_Factor, ncol = 3) +
+  scale_x_continuous(breaks = c(0, 45, 90, 135, 180), labels = deg_labels) +
+  scale_colour_manual(values = ss_pal) +
+  scale_fill_manual(values = ss_pal) +
+  labs(
+    title    = bquote("NS_E2 Set-Size-Specific MAP Angular Displacement (" * Delta * mu[MAP] * ") With 95% HPD Ribbons vs. Pooled Reference"),
+    subtitle = "Solid colored curve & ribbon: By-Set-Size VP / Swap / Guess (MAP & 95% HPD) | Dashed grey: Pooled VP / Swap / Guess MAP",
+    x = "Physical orientation (deg)",
+    y = bquote("Angular displacement" ~ Delta * mu[MAP] ~ "(deg)")
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "none")
+
+print(p_disp_ribbon)
+save_fig(p_disp_ribbon, "02b_vp_byss_displacement_ribbons_vs_pooled", width = 11.2, height = 6.6)
+
+# Diagnostic: How much does MAP differ from circular median across set sizes?
+map_vs_med_tbl <- geom_byss_vp %>%
+  filter(idx > 1L) %>%
+  group_by(setsize) %>%
+  summarise(
+    Mean_Abs_MAP_m_Med_deg = mean(abs(map_minus_med_deg)),
+    Max_Abs_MAP_m_Med_deg  = max(abs(map_minus_med_deg)),
+    Max_Shift_Bin_deg      = phys_deg[which.max(abs(map_minus_med_deg))],
+    Med_HPD_Width_deg      = median(warp_hpd_hi_deg - warp_hpd_lo_deg),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  map_vs_med_tbl %>% mutate(across(-setsize, ~ round(.x, 2))),
+  caption = "Posterior Mode (MAP) vs. Circular Median Diagnostic and Typical 95% HPD Credible Interval Width Across Set Sizes 1–6"
+)
+```
+
+---
+
+## Part 4: Quantitative Tests of Categorical Responding & Clustering Across Memory Load (Set Sizes 1 → 6)
+
+```{r categorical-clustering-tests, fig.width = 11.2, fig.height = 7.4}
+# Compute full 2,000-draw posterior matrices of categorical geometry metrics for VP and EP across SS1..SS6
+cat_draws_vp <- lapply(1:6, function(k) compute_categorical_metrics_draws(fit_byss_vp[[k]]$mcmc, max_draws = n_geom_draws))
+cat_draws_ep <- lapply(1:6, function(k) compute_categorical_metrics_draws(fit_byss_ep[[k]]$mcmc, max_draws = n_geom_draws))
+
+# Also evaluate the exact metrics directly on the 72-bin MAP vectors
+map_metrics_vp <- purrr::map_dfr(1:6, function(k) {
+  mv <- geom_byss_vp %>% filter(setsize == k) %>% arrange(idx) %>% pull(map)
+  as_tibble_row(eval_categorical_metrics_vec(mv)) %>% mutate(setsize = k)
+})
+
+summarize_cat_series <- function(draws_list, family_lbl, map_df = NULL) {
+  purrr::map_dfr(1:6, function(k) {
+    d <- draws_list[[k]]
+    out <- tibble(
+      Family            = family_lbl,
+      SetSize           = k,
+      a4_mean           = mean(d$a4_sin4_deg),
+      a4_lo             = quantile(d$a4_sin4_deg, 0.025, names = FALSE),
+      a4_hi             = quantile(d$a4_sin4_deg, 0.975, names = FALSE),
+      rms_raw_mean      = mean(d$rms_warp_raw_deg),
+      rms_raw_lo        = quantile(d$rms_warp_raw_deg, 0.025, names = FALSE),
+      rms_raw_hi        = quantile(d$rms_warp_raw_deg, 0.975, names = FALSE),
+      rms_algn_mean     = mean(d$rms_warp_algn_deg),
+      mean_shift_deg    = mean(d$mean_shift_deg),
+      C4_mean           = mean(d$cluster_C4),
+      C4_lo             = quantile(d$cluster_C4, 0.025, names = FALSE),
+      C4_hi             = quantile(d$cluster_C4, 0.975, names = FALSE),
+      dist_obl_mean     = mean(d$dist_oblique_deg),
+      dist_obl_lo       = quantile(d$dist_oblique_deg, 0.025, names = FALSE),
+      dist_obl_hi       = quantile(d$dist_oblique_deg, 0.975, names = FALSE),
+      slope_obl_mean    = mean(d$slope_oblique),
+      slope_obl_lo      = quantile(d$slope_oblique, 0.025, names = FALSE),
+      slope_obl_hi      = quantile(d$slope_oblique, 0.975, names = FALSE),
+      slope_card_mean   = mean(d$slope_cardinal),
+      slope_card_lo     = quantile(d$slope_cardinal, 0.025, names = FALSE),
+      slope_card_hi     = quantile(d$slope_cardinal, 0.975, names = FALSE),
+      slope_ratio_mean  = mean(d$slope_ratio),
+      slope_ratio_lo    = quantile(d$slope_ratio, 0.025, names = FALSE),
+      slope_ratio_hi    = quantile(d$slope_ratio, 0.975, names = FALSE)
+    )
+    if (!is.null(map_df)) {
+      mr <- map_df %>% filter(setsize == k)
+      out <- out %>% mutate(
+        a4_map        = mr$a4_sin4_deg,
+        rms_raw_map   = mr$rms_warp_raw_deg,
+        C4_map        = mr$cluster_C4,
+        dist_obl_map  = mr$dist_oblique_deg,
+        slope_obl_map = mr$slope_oblique,
+        slope_card_map = mr$slope_cardinal
+      )
+    }
+    out
+  })
+}
+
+cat_sum_vp <- summarize_cat_series(cat_draws_vp, "VP / Swap / Guess", map_metrics_vp)
+cat_sum_ep <- summarize_cat_series(cat_draws_ep, "EP / Swap / Guess")
+cat_sum_all <- bind_rows(cat_sum_vp, cat_sum_ep)
+readr::write_csv(cat_sum_all, file.path(tab_dir, "06_categorical_clustering_metrics_by_setsize.csv"))
+
+knitr::kable(
+  cat_sum_vp %>%
+    transmute(
+      SetSize,
+      `a4 MAP (deg)`          = round(a4_map, 2),
+      `a4 Post [95% CrI]`     = sprintf("%+.2f [%+.2f, %+.2f]", a4_mean, a4_lo, a4_hi),
+      `RMS Warp MAP (deg)`    = round(rms_raw_map, 2),
+      `Global Shift (deg)`    = round(mean_shift_deg, 2),
+      `Oblique C4 [95% CrI]`  = sprintf("%+.3f [%+.3f, %+.3f]", C4_mean, C4_lo, C4_hi),
+      `Dist->Oblique (deg)`   = sprintf("%.2f [%.2f, %.2f]", dist_obl_mean, dist_obl_lo, dist_obl_hi),
+      `Oblique Slope (dmu/dth)`  = sprintf("%.2f [%.2f, %.2f]", slope_obl_mean, slope_obl_lo, slope_obl_hi),
+      `Cardinal Slope (dmu/dth)` = sprintf("%.2f [%.2f, %.2f]", slope_card_mean, slope_card_lo, slope_card_hi)
+    ),
+  caption = "VP / Swap / Guess Categorical Bias & Clustering Metrics Across Set Sizes 1–6 (Physical Baseline: a4 = 0, C4 = 0, Dist->Oblique = 22.50 deg, Slopes = 1.00)"
+)
+
+# Exact Bayesian linear load-trend & pairwise contrasts across SS1..SS6 (independent posterior draws!)
+n_d_min <- min(vapply(cat_draws_vp, nrow, integer(1L)))
+ss_x    <- 1:6
+ss_xc   <- ss_x - mean(ss_x)
+ss_den  <- sum(ss_xc^2)
+
+trend_metrics <- c(
+  "a4_sin4_deg"       = "Cardinal repulsion a4 (deg)",
+  "rms_warp_algn_deg" = "SO(2)-aligned RMS warp (deg)",
+  "cluster_C4"        = "Oblique clustering C4 (-mean cos 4mu)",
+  "dist_oblique_deg"  = "Mean dist. to oblique (deg; lower = tighter)",
+  "slope_oblique"     = "Local oblique slope (lower = tighter cluster)",
+  "slope_cardinal"    = "Local cardinal slope (higher = stronger repulsion)",
+  "slope_ratio"       = "Cardinal / Oblique slope ratio"
+)
+
+trend_tbl <- purrr::map_dfr(names(trend_metrics), function(m_col) {
+  mat <- sapply(1:6, function(k) cat_draws_vp[[k]][[m_col]][seq_len(n_d_min)])
+  slope_draws <- as.numeric(mat %*% ss_xc) / ss_den
+  d_6_1       <- mat[, 6L] - mat[, 1L]
+  d_5_1       <- mat[, 5L] - mat[, 1L]
+  d_hi_lo     <- rowMeans(mat[, 4:6]) - rowMeans(mat[, 1:2])
+  tibble(
+    Metric             = unname(trend_metrics[m_col]),
+    Slope_per_Item     = sprintf("%+.3f [%+.3f, %+.3f]", mean(slope_draws),
+                                 quantile(slope_draws, 0.025, names = FALSE),
+                                 quantile(slope_draws, 0.975, names = FALSE)),
+    P_Slope_gt_0       = mean(slope_draws > 0),
+    Diff_SS6_minus_SS1 = sprintf("%+.3f [%+.3f, %+.3f]", mean(d_6_1),
+                                 quantile(d_6_1, 0.025, names = FALSE),
+                                 quantile(d_6_1, 0.975, names = FALSE)),
+    P_SS6_gt_SS1       = mean(d_6_1 > 0),
+    Diff_SS456_m_SS12  = sprintf("%+.3f [%+.3f, %+.3f]", mean(d_hi_lo),
+                                 quantile(d_hi_lo, 0.025, names = FALSE),
+                                 quantile(d_hi_lo, 0.975, names = FALSE)),
+    P_High_gt_Low      = mean(d_hi_lo > 0)
+  )
+})
+readr::write_csv(trend_tbl, file.path(tab_dir, "07_bayesian_load_trend_tests_vp.csv"))
+
+knitr::kable(
+  trend_tbl %>% mutate(across(starts_with("P_"), ~ round(.x, 4))),
+  caption = "Bayesian Posterior Trend Tests Across Memory Load (Set Sizes 1 -> 6) Under VP / Swap / Guess"
+)
+
+# Figure 3: 4-panel quantitative categorical bias & clustering progression across Set Sizes 1-6 (VP vs EP)
+fam_pal <- c("VP / Swap / Guess" = "#0072B2", "EP / Swap / Guess" = "#D55E00")
+
+p_cat_a4 <- ggplot(cat_sum_all, aes(x = SetSize, y = a4_mean, colour = Family, fill = Family)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey55") +
+  geom_ribbon(aes(ymin = a4_lo, ymax = a4_hi), alpha = 0.16, colour = NA) +
+  geom_line(linewidth = 0.85) +
+  geom_point(size = 2.2) +
+  scale_x_continuous(breaks = 1:6) +
+  scale_colour_manual(values = fam_pal) +
+  scale_fill_manual(values = fam_pal) +
+  labs(title = bquote("Cardinal Repulsion Amplitude" ~ a[4]), x = "Set size", y = bquote(a[4] ~ "(deg)"), colour = NULL, fill = NULL) +
+  theme_minimal(base_size = 10.5) +
+  theme(legend.position = "bottom")
+
+p_cat_c4 <- ggplot(cat_sum_all, aes(x = SetSize, y = C4_mean, colour = Family, fill = Family)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey55") +
+  geom_ribbon(aes(ymin = C4_lo, ymax = C4_hi), alpha = 0.16, colour = NA) +
+  geom_line(linewidth = 0.85) +
+  geom_point(size = 2.2) +
+  scale_x_continuous(breaks = 1:6) +
+  scale_colour_manual(values = fam_pal) +
+  scale_fill_manual(values = fam_pal) +
+  labs(title = bquote("Oblique Clustering Index" ~ C[4] == -bar(cos(4 * mu))), x = "Set size", y = bquote(C[4] ~ "(>0 = tighter oblique clusters)"), colour = NULL, fill = NULL) +
+  theme_minimal(base_size = 10.5) +
+  theme(legend.position = "none")
+
+p_cat_dist <- ggplot(cat_sum_all, aes(x = SetSize, y = dist_obl_mean, colour = Family, fill = Family)) +
+  geom_hline(yintercept = 22.5, linetype = "dashed", colour = "grey55") +
+  geom_ribbon(aes(ymin = dist_obl_lo, ymax = dist_obl_hi), alpha = 0.16, colour = NA) +
+  geom_line(linewidth = 0.85) +
+  geom_point(size = 2.2) +
+  scale_x_continuous(breaks = 1:6) +
+  scale_colour_manual(values = fam_pal) +
+  scale_fill_manual(values = fam_pal) +
+  labs(title = "Mean Distance to Nearest Oblique (45\u00b0/135\u00b0)", x = "Set size", y = "Mean distance (deg; 22.5\u00b0 = uniform)", colour = NULL, fill = NULL) +
+  theme_minimal(base_size = 10.5) +
+  theme(legend.position = "none")
+
+slope_vp_long <- bind_rows(
+  cat_sum_vp %>% transmute(SetSize, Zone = "Cardinal boundaries (0\u00b0, 90\u00b0)", val = slope_card_mean, lo = slope_card_lo, hi = slope_card_hi),
+  cat_sum_vp %>% transmute(SetSize, Zone = "Oblique attractors (45\u00b0, 135\u00b0)", val = slope_obl_mean,  lo = slope_obl_lo,  hi = slope_obl_hi)
+)
+p_cat_slope <- ggplot(slope_vp_long, aes(x = SetSize, y = val, colour = Zone, fill = Zone)) +
+  geom_hline(yintercept = 1.0, linetype = "dashed", colour = "grey55") +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.16, colour = NA) +
+  geom_line(linewidth = 0.85) +
+  geom_point(size = 2.2) +
+  scale_x_continuous(breaks = 1:6) +
+  scale_colour_manual(values = c("Cardinal boundaries (0\u00b0, 90\u00b0)" = "#CC79A7", "Oblique attractors (45\u00b0, 135\u00b0)" = "#009E73")) +
+  scale_fill_manual(values   = c("Cardinal boundaries (0\u00b0, 90\u00b0)" = "#CC79A7", "Oblique attractors (45\u00b0, 135\u00b0)" = "#009E73")) +
+  labs(title = bquote("VP Local Compression vs. Repulsion Slope (" * d * mu / d * theta * ")"), x = "Set size", y = "Local slope (<1 = compression)", colour = NULL, fill = NULL) +
+  theme_minimal(base_size = 10.5) +
+  theme(legend.position = "bottom")
+
+p_cat_quad <- ((p_cat_a4 | p_cat_c4) / (p_cat_dist | p_cat_slope)) +
+  plot_annotation(
+    title    = "NS_E2 Quantitative Categorical Warping & Clustering Across Memory Load (Set Sizes 1–6)",
+    subtitle = "Posterior means with 95% credible intervals; comparing VP / Swap / Guess against EP / Swap / Guess"
+  )
+
+print(p_cat_quad)
+save_fig(p_cat_quad, "03_categorical_bias_and_clustering_vs_setsize", width = 11.2, height = 7.8)
+```
+
+### 4B. Pairwise Geometry Similarity Across Set Sizes & Semicircular Clustering Map (SS1 vs. SS6)
+
+```{r pairwise-similarity-and-semicircle, fig.width = 10.8, fig.height = 5.4}
+mu_map_list <- c(
+  lapply(1:6, function(k) geom_byss_vp %>% filter(setsize == k) %>% arrange(idx) %>% pull(map)),
+  list(geom_pooled_vp %>% arrange(idx) %>% pull(map))
+)
+g_names <- c(paste0("SS", 1:6), "POOLED")
+names(mu_map_list) <- g_names
+
+rmsd_mat <- matrix(0.0, length(g_names), length(g_names), dimnames = list(g_names, g_names))
+corr_mat <- matrix(1.0, length(g_names), length(g_names), dimnames = list(g_names, g_names))
+for (i in seq_along(g_names)) {
+  for (j in seq_along(g_names)) {
+    rmsd_mat[i, j] <- aligned_circ_rmsd_deg(mu_map_list[[i]], mu_map_list[[j]])
+    corr_mat[i, j] <- warp_correlation(mu_map_list[[i]], mu_map_list[[j]])
+  }
+}
+
+knitr::kable(
+  round(rmsd_mat, 2),
+  caption = "Pairwise SO(2)-Aligned Circular RMSD (deg) Between Recovered MAP Geometries Across Set Sizes 1–6 and Pooled VP"
+)
+
+knitr::kable(
+  round(corr_mat, 3),
+  caption = "Pairwise MAP Warping Correlation (r) Across Set Sizes 1–6 and Pooled VP"
+)
+
+# Figure 4: Semicircular orientation map comparing SS1 vs. SS6 MAP placements
+semicircle_grid <- tibble(theta = seq(0, pi, length.out = 181))
+r_psych <- 1.0
+r_phys  <- 0.76
+df_semi <- geom_byss_vp %>%
+  filter(setsize %in% c(1L, 6L)) %>%
+  mutate(Panel = factor(ifelse(setsize == 1L, "Set Size 1 (Low Load)", "Set Size 6 (High Load)"),
+                        levels = c("Set Size 1 (Low Load)", "Set Size 6 (High Load)")))
+
+cat_guides <- tibble(
+  ang   = c(0, pi / 4, pi / 2, 3 * pi / 4, pi),
+  label = c("0\u00b0", "45\u00b0", "90\u00b0", "135\u00b0", "180\u00b0")
+)
+
+p_semi_cmp <- ggplot() +
+  geom_path(data = semicircle_grid, aes(x = r_psych * cos(theta), y = r_psych * sin(theta)),
+            colour = "grey82", linewidth = 0.45) +
+  geom_path(data = semicircle_grid, aes(x = r_phys * cos(theta), y = r_phys * sin(theta)),
+            colour = "grey88", linetype = "dashed", linewidth = 0.45) +
+  geom_segment(
+    data = df_semi %>% filter(abs(physical - map) < pi / 2),
+    aes(x = r_phys * cos(physical), y = r_phys * sin(physical),
+        xend = r_psych * cos(map), yend = r_psych * sin(map)),
+    colour = "grey70", linewidth = 0.35, alpha = 0.75
+  ) +
+  geom_point(
+    data = df_semi,
+    aes(x = r_phys * cos(physical), y = r_phys * sin(physical)),
+    colour = "grey55", size = 1.1, alpha = 0.75
+  ) +
+  geom_point(
+    data = df_semi,
+    aes(x = r_psych * cos(map), y = r_psych * sin(map), colour = Panel),
+    size = 2.0, alpha = 0.92
+  ) +
+  geom_text(
+    data = cat_guides,
+    aes(x = 1.12 * cos(ang), y = 1.12 * sin(ang), label = label),
+    size = 3.2, colour = "grey30"
+  ) +
+  facet_wrap(~ Panel, ncol = 2) +
+  scale_colour_manual(values = c("Set Size 1 (Low Load)" = ss_pal[["Set Size 1"]],
+                                 "Set Size 6 (High Load)" = ss_pal[["Set Size 6"]])) +
+  coord_equal(xlim = c(-1.22, 1.22), ylim = c(-0.08, 1.22)) +
+  labs(
+    title    = "NS_E2 Semicircular MAP Orientation Map: Low Load (Set Size 1) vs. High Load (Set Size 6)",
+    subtitle = "Inner dashed arc: physical orientations | Outer arc: posterior MAP \u03bc positions (comparing SS1 vs. SS6)",
+    x = NULL, y = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid = element_blank(), axis.text = element_blank(), legend.position = "none")
+
+print(p_semi_cmp)
+save_fig(p_semi_cmp, "04_vp_byss_semicircle_clustering_ss1_vs_ss6", width = 10.8, height = 5.4)
+```
+
+---
+
+## Part 5: VP & Mixture Parameters Across Set Sizes & Empirical Response Clustering Check
+
+```{r params-and-empirical-clustering, fig.width = 11.0, fig.height = 7.0}
+extract_byss_vp_params <- function() {
+  purrr::map_dfr(1:6, function(k) {
+    dm <- do.call(rbind, fit_byss_vp[[k]]$mcmc)
+    sv <- dm[, "sigma"]
+    tv <- dm[, "tau"]
+    cv <- sv * sqrt(tv)
+    pm <- dm[, "pMem"]
+    ps <- if (k >= 2L) dm[, "pSwap"] else rep(0.0, nrow(dm))
+    pg <- dm[, "pGuess"]
+    tibble(
+      Scope   = "By-Set-Size VP (free mu_k, tau_k)",
+      SetSize = k,
+      param   = factor(c("sigma (rad)", "tau (rad^-2)", "CV(J)", "pMem", "pSwap", "pGuess"),
+                       levels = c("sigma (rad)", "tau (rad^-2)", "CV(J)", "pMem", "pSwap", "pGuess")),
+      median  = c(median(sv), median(tv), median(cv), median(pm), median(ps), median(pg)),
+      low     = c(quantile(sv, 0.025, names = FALSE), quantile(tv, 0.025, names = FALSE),
+                  quantile(cv, 0.025, names = FALSE), quantile(pm, 0.025, names = FALSE),
+                  quantile(ps, 0.025, names = FALSE), quantile(pg, 0.025, names = FALSE)),
+      high    = c(quantile(sv, 0.975, names = FALSE), quantile(tv, 0.975, names = FALSE),
+                  quantile(cv, 0.975, names = FALSE), quantile(pm, 0.975, names = FALSE),
+                  quantile(ps, 0.975, names = FALSE), quantile(pg, 0.975, names = FALSE))
+    )
+  })
+}
+
+extract_pooled_vp_params <- function() {
+  dm <- do.call(rbind, fit_pooled_vp$mcmc)
+  tv <- dm[, "tau"]
+  purrr::map_dfr(1:6, function(k) {
+    sv <- dm[, paste0("sigma[", k, "]")]
+    cv <- sv * sqrt(tv)
+    pm <- dm[, paste0("pMem[", k, "]")]
+    ps <- if (k >= 2L) dm[, paste0("pSwap[", k, "]")] else rep(0.0, nrow(dm))
+    pg <- dm[, paste0("pGuess[", k, "]")]
+    tibble(
+      Scope   = "Pooled VP (shared mu, tau)",
+      SetSize = k,
+      param   = factor(c("sigma (rad)", "tau (rad^-2)", "CV(J)", "pMem", "pSwap", "pGuess"),
+                       levels = c("sigma (rad)", "tau (rad^-2)", "CV(J)", "pMem", "pSwap", "pGuess")),
+      median  = c(median(sv), median(tv), median(cv), median(pm), median(ps), median(pg)),
+      low     = c(quantile(sv, 0.025, names = FALSE), quantile(tv, 0.025, names = FALSE),
+                  quantile(cv, 0.025, names = FALSE), quantile(pm, 0.025, names = FALSE),
+                  quantile(ps, 0.025, names = FALSE), quantile(pg, 0.025, names = FALSE)),
+      high    = c(quantile(sv, 0.975, names = FALSE), quantile(tv, 0.975, names = FALSE),
+                  quantile(cv, 0.975, names = FALSE), quantile(pm, 0.975, names = FALSE),
+                  quantile(ps, 0.975, names = FALSE), quantile(pg, 0.975, names = FALSE))
+    )
+  })
+}
+
+param_cmp_df <- bind_rows(extract_byss_vp_params(), extract_pooled_vp_params())
+readr::write_csv(param_cmp_df, file.path(tab_dir, "08_vp_parameter_trajectories_byss_vs_pooled.csv"))
+
+p_params <- ggplot(param_cmp_df, aes(x = SetSize, y = median, colour = Scope, fill = Scope)) +
+  geom_ribbon(aes(ymin = low, ymax = high), alpha = 0.16, colour = NA) +
+  geom_line(linewidth = 0.82) +
+  geom_point(size = 2.0) +
+  facet_wrap(~ param, scales = "free_y", ncol = 3) +
+  scale_x_continuous(breaks = 1:6) +
+  scale_colour_manual(values = c("By-Set-Size VP (free mu_k, tau_k)" = "#0072B2",
+                                 "Pooled VP (shared mu, tau)"        = "#E69F00")) +
+  scale_fill_manual(values   = c("By-Set-Size VP (free mu_k, tau_k)" = "#0072B2",
+                                 "Pooled VP (shared mu, tau)"        = "#E69F00")) +
+  labs(
+    title    = "NS_E2 VP / Swap / Guess Parameter Trajectories: By-Set-Size vs. Pooled Fits",
+    subtitle = "Posterior medians with 95% credible intervals across Set Sizes 1–6",
+    x = "Set size", y = "Posterior estimate", colour = NULL, fill = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom")
+
+print(p_params)
+save_fig(p_params, "05_vp_byss_parameter_trajectories", width = 11.0, height = 6.8)
+
+# Empirical vs. Generative PPC Marginal Response Distribution across [0, 180) deg
+sim_response_dist <- function(mcmc_obj, k, is_pooled = FALSE, n_draws = n_ppc_draws) {
+  dm       <- do.call(rbind, mcmc_obj)
+  draw_idx <- unique(round(seq(1, nrow(dm), length.out = n_draws)))
+  mu_cols  <- paste0("mu[", seq_len(N_STIMULI), "]")
+  blk      <- dobj$ss_blocks[[k]]
+  ys       <- vector("list", length(draw_idx))
+  for (ii in seq_along(draw_idx)) {
+    d_i   <- draw_idx[ii]
+    mu_v  <- dm[d_i, mu_cols]
+    sig_v <- dm[d_i, if (is_pooled) paste0("sigma[", k, "]") else "sigma"]
+    tau_v <- dm[d_i, "tau"]
+    pg_v  <- dm[d_i, if (is_pooled) paste0("pGuess[", k, "]") else "pGuess"]
+    w_mem <- if (k == 1L) (1 - pg_v) else dm[d_i, if (is_pooled) paste0("omega", k, "[", seq_len(k), "]") else paste0("omega[", seq_len(k), "]")]
+    probs <- pmax(c(w_mem, pg_v), 0.0); probs <- probs / sum(probs)
+
+    comp  <- sample.int(length(probs), size = blk$nTrials, replace = TRUE, prob = probs)
+    y_sim <- numeric(blk$nTrials)
+    is_g  <- (comp == length(probs))
+    if (any(is_g)) y_sim[is_g] <- runif(sum(is_g), 0, pi)
+    if (any(!is_g)) {
+      idx_m <- which(!is_g); n_m <- length(idx_m)
+      chosen_stim <- blk$s[cbind(idx_m, comp[idx_m])]
+      shape_J <- 1.0 / (sig_v * sig_v * tau_v)
+      sig_t   <- 1.0 / sqrt(pmax(rgamma(n_m, shape = shape_J, scale = tau_v), 1e-300))
+      eps     <- rnorm(n_m, 0.0, sig_t)
+      big     <- !is.finite(eps) | abs(eps) > 1e9 * pi
+      y_m     <- numeric(n_m)
+      if (any(big))  y_m[big]  <- runif(sum(big), 0, pi)
+      if (any(!big)) y_m[!big] <- (mu_v[chosen_stim[!big]] + eps[!big]) %% pi
+      y_sim[idx_m] <- y_m
+    }
+    ys[[ii]] <- y_sim * 180 / pi
+  }
+  unlist(ys, use.names = FALSE)
+}
+
+resp_emp <- purrr::map_dfr(1:6, function(k) {
+  tibble(SetSize = factor(paste("Set Size", k), levels = paste("Set Size", 1:6)),
+         resp_deg = dobj$ss_blocks[[k]]$y * 180 / pi)
+})
+resp_ppc <- purrr::map_dfr(1:6, function(k) {
+  bind_rows(
+    tibble(SetSize = factor(paste("Set Size", k), levels = paste("Set Size", 1:6)),
+           Model = "By-Set-Size VP (free mu_k)", resp_deg = sim_response_dist(fit_byss_vp[[k]]$mcmc, k, is_pooled = FALSE)),
+    tibble(SetSize = factor(paste("Set Size", k), levels = paste("Set Size", 1:6)),
+           Model = "Pooled VP (shared mu)",      resp_deg = sim_response_dist(fit_pooled_vp$mcmc,    k, is_pooled = TRUE))
+  )
+})
+
+# Exact periodic circular KDE on [0, 180) deg (eliminates artificial boundary drop at 0 and 180 deg)
+circular_kde_180 <- function(x_deg, bw = 5.0, n_grid = 361L) {
+  x_pad <- c(x_deg - 180.0, x_deg, x_deg + 180.0)
+  d     <- density(x_pad, bw = bw, from = 0.0, to = 180.0, n = n_grid)
+  tibble(resp_deg = d$x, dens = 3.0 * d$y)
+}
+
+resp_ppc_kde <- resp_ppc %>%
+  group_by(SetSize, Model) %>%
+  reframe(circular_kde_180(resp_deg, bw = 4.5))
+
+p_resp_dist <- ggplot() +
+  geom_vline(xintercept = c(45, 135), linetype = "dotted", colour = "grey75", linewidth = 0.45) +
+  geom_vline(xintercept = 90, linetype = "dotdash", colour = "grey75", linewidth = 0.45) +
+  geom_histogram(
+    data = resp_emp, aes(x = resp_deg, y = after_stat(density)),
+    breaks = seq(0, 180, by = 5), fill = "grey83", colour = "grey70", linewidth = 0.2
+  ) +
+  geom_line(
+    data = resp_ppc_kde, aes(x = resp_deg, y = dens, colour = Model),
+    linewidth = 0.85
+  ) +
+  facet_wrap(~ SetSize, ncol = 3) +
+  scale_x_continuous(limits = c(0, 180), breaks = deg_breaks, labels = deg_labels) +
+  scale_colour_manual(values = c("By-Set-Size VP (free mu_k)" = "#0072B2", "Pooled VP (shared mu)" = "#E69F00")) +
+  labs(
+    title    = "NS_E2 Empirical vs. Generative Marginal Response Density Across Orientation Space [0\u00b0, 180\u00b0)",
+    subtitle = sprintf("Grey histograms: empirical responses (5\u00b0 bins, %s trials/SS) | Curves: circular KDE of generative PPCs (no boundary artifact at 0\u00b0/180\u00b0)",
+                       scales::comma(dobj$ss_blocks$ss1$nTrials)),
+    x = "Reported orientation (deg)", y = "Response density", colour = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom")
+
+print(p_resp_dist)
+save_fig(p_resp_dist, "06_empirical_vs_ppc_categorical_response_density", width = 11.2, height = 6.6)
+```
+
+---
+
+## Part 6: High-Load Mechanism Audit — Clean Low-Load Contrasts (`SS1–SS3`) & Non-Uniform Guessing Diagnostic (`SS4–SS6`)
+
+Because `NS_E2` uses masked Gabor gratings that raise reproduction noise substantially at high load ($\text{CircSD} = 37.6^\circ\text{--}47.9^\circ$ at Set Sizes 4–6), we separate two distinct drivers of the set-size geometry shift:
+
+1. **Immediate Low-to-Moderate Load Attenuation (`SS1 -> SS2 -> SS3`):** Where every single bin is tightly constrained (`Max_Rhat <= 1.010`, `0/72` bins with $|\Delta\mu| > 20^\circ$, median 95% HPD width $7.2^\circ\text{--}19.6^\circ$), we test exact posterior contrasts `SS2 - SS1` and `SS3 - SS1`.
+2. **High-Load Asymmetric Response / Guessing Bias (`SS4 -> SS6`):** On large-error trials ($|\text{error}| > 45^\circ$), we check whether individual participants' responses are uniform on $[0^\circ, 180^\circ)$ or concentrated around a preferred axis (which a uniform-$1/\pi$-guess model absorbs into unconstrained high-load $\mu_j^{(k)}$ bins).
+
+```{r high-load-diagnostic-audit, fig.width = 11.0, fig.height = 5.6}
+# 6A. Non-mu vs. mu convergence audit across By-Set-Size VP fits
+conv_split_tbl <- purrr::map_dfr(1:6, function(k) {
+  m  <- fit_byss_vp[[k]]$mcmc
+  vn <- setdiff(coda::varnames(m), c("mu[1]", "deviance"))
+  rh <- coda::gelman.diag(m[, vn], autoburnin = FALSE, multivariate = FALSE)$psrf[, "Point est."]
+  is_mu <- grepl("^mu\\[", vn)
+  tibble(
+    SetSize            = k,
+    Scalar_Max_Rhat    = max(rh[!is_mu], na.rm = TRUE),
+    Scalar_Worst_Param = names(which.max(rh[!is_mu])),
+    Mu_Bins_Rhat_gt105 = sum(rh[is_mu] > 1.05, na.rm = TRUE),
+    Mu_Max_Rhat        = max(rh[is_mu], na.rm = TRUE),
+    Bins_Warp_gt20deg  = sum(abs((geom_byss_vp %>% filter(setsize == k))$warp_map_deg) > 20.0)
+  )
+})
+readr::write_csv(conv_split_tbl, file.path(tab_dir, "09_convergence_split_scalar_vs_mu.csv"))
+
+knitr::kable(
+  conv_split_tbl %>% mutate(Scalar_Max_Rhat = round(Scalar_Max_Rhat, 4), Mu_Max_Rhat = round(Mu_Max_Rhat, 4)),
+  caption = "By-Set-Size VP / Swap / Guess Convergence Breakdown: All Scalar Mixture/Precision Parameters vs. 71 Free Orientation Bins"
+)
+
+# 6B. Exact low-load posterior contrasts (SS2 - SS1 and SS3 - SS1)
+low_load_tbl <- purrr::map_dfr(c("a4_sin4_deg", "cluster_C4", "dist_oblique_deg", "slope_oblique", "slope_cardinal"), function(m_col) {
+  d1 <- cat_draws_vp[[1L]][[m_col]][seq_len(n_d_min)]
+  d2 <- cat_draws_vp[[2L]][[m_col]][seq_len(n_d_min)]
+  d3 <- cat_draws_vp[[3L]][[m_col]][seq_len(n_d_min)]
+  d21 <- d2 - d1
+  d31 <- d3 - d1
+  tibble(
+    Metric          = unname(trend_metrics[m_col]),
+    Diff_SS2_m_SS1  = sprintf("%+.3f [%+.3f, %+.3f]", mean(d21), quantile(d21, 0.025), quantile(d21, 0.975)),
+    P_SS2_gt_SS1    = mean(d21 > 0),
+    Diff_SS3_m_SS1  = sprintf("%+.3f [%+.3f, %+.3f]", mean(d31), quantile(d31, 0.025), quantile(d31, 0.975)),
+    P_SS3_gt_SS1    = mean(d31 > 0)
+  )
+})
+readr::write_csv(low_load_tbl, file.path(tab_dir, "10_low_load_contrasts_ss1_ss2_ss3.csv"))
+
+knitr::kable(
+  low_load_tbl %>% mutate(across(starts_with("P_"), ~ round(.x, 4))),
+  caption = "Clean Low-to-Moderate Load Posterior Contrasts (SS2 - SS1 and SS3 - SS1, Where All 72 Bins Are Tightly Constrained)"
+)
+
+# 6C. Per-participant large-error (|error| > 45 deg) response distribution at SS6 (checking uniform guess assumption)
+guess_bias_tbl <- dobj$rawData %>%
+  filter(setsize == 6L, abs(error) > 45.0) %>%
+  mutate(
+    in_horiz_60 = (response >= 150.0) | (response < 30.0),
+    in_60_90    = (response >= 60.0)  & (response < 90.0),
+    resp_rad    = response * pi / 180
+  ) %>%
+  group_by(pid) %>%
+  summarise(
+    N_LargeErr_SS6     = n(),
+    Pct_150_to_30_deg  = 100 * mean(in_horiz_60),
+    Pct_60_to_90_deg   = 100 * mean(in_60_90),
+    Rayleigh_R_2theta  = sqrt(mean(cos(2 * resp_rad))^2 + mean(sin(2 * resp_rad))^2),
+    Mean_Axis_deg      = ((atan2(mean(sin(2 * resp_rad)), mean(cos(2 * resp_rad))) / 2) %% pi) * 180 / pi,
+    .groups = "drop"
+  )
+readr::write_csv(guess_bias_tbl, file.path(tab_dir, "11_ss6_large_error_guessing_bias_by_pid.csv"))
+
+knitr::kable(
+  guess_bias_tbl %>% mutate(across(c(Pct_150_to_30_deg, Pct_60_to_90_deg, Mean_Axis_deg), ~ round(.x, 1)),
+                            Rayleigh_R_2theta = round(Rayleigh_R_2theta, 3)),
+  caption = "Per-Participant Large-Error (|error| > 45 deg) Response Uniformity Audit at Set Size 6 (Uniform Baseline: 33.3% in [150, 30), 16.7% in [60, 90), R = 0)"
+)
+
+# Figure 7: Per-participant SS6 large-error response density across [0, 180)
+p_guess_audit <- dobj$rawData %>%
+  filter(setsize == 6L, abs(error) > 45.0) %>%
+  ggplot(aes(x = response)) +
+  geom_hline(yintercept = 1 / 180, linetype = "dashed", colour = "#D55E00", linewidth = 0.6) +
+  geom_histogram(aes(y = after_stat(density)), breaks = seq(0, 180, by = 15),
+                 fill = "#0072B2", alpha = 0.65, colour = "white", linewidth = 0.25) +
+  facet_wrap(~ paste0("Participant ", pid), ncol = 3) +
+  scale_x_continuous(limits = c(0, 180), breaks = deg_breaks, labels = deg_labels) +
+  labs(
+    title    = "High-Load Non-Uniform Guessing Audit: Set Size 6 Responses With |Error| > 45\u00b0",
+    subtitle = "Dashed orange line: exact uniform 1/180 density | Checking per-participant uniformity of high-load large-error responses",
+    x = "Reported orientation (deg)", y = "Density"
+  ) +
+  theme_minimal(base_size = 11)
+
+print(p_guess_audit)
+save_fig(p_guess_audit, "07_high_load_nonuniform_guessing_audit", width = 11.0, height = 5.6)
+```
+
+---
+
+## Executive Summary
+
+```{r executive-summary, echo = FALSE}
+cat(sprintf("1. Model Comparison Across All %s Trials (Shared vs. By-Set-Size Geometry):\n", scales::comma(dobj$nTrials_total)))
+for (i in seq_len(nrow(ic_2x2_tbl))) {
+  r <- ic_2x2_tbl[i, ]
+  cat(sprintf("   #%d %-50s | ELPD = %8.2f (dELPD = %+7.2f +/- %5.2f) | p_LOO = %6.1f\n",
+              i, r$Label, r$ELPD_LOO, r$dELPD_vs_Best, r$SE_diff, r$p_LOO))
+}
+
+cat("\n2. Categorical Geometry Metrics by Set Size (VP / Swap / Guess):\n")
+for (i in seq_len(nrow(cat_sum_vp))) {
+  r <- cat_sum_vp[i, ]
+  cat(sprintf("   SS%d | a4 = %+5.2f deg (MAP %+5.2f) | RMS = %4.2f | C4 = %+6.3f | Dist->Obl = %5.2f deg | Slopes Obl=%.2f / Card=%.2f\n",
+              r$SetSize, r$a4_mean, r$a4_map, r$rms_raw_mean, r$C4_mean, r$dist_obl_mean, r$slope_obl_mean, r$slope_card_mean))
+}
+
+cat("\n3. Bayesian Load-Effect Trend Tests (Set Sizes 1 -> 6, VP / Swap / Guess):\n")
+for (i in seq_len(nrow(trend_tbl))) {
+  r <- trend_tbl[i, ]
+  cat(sprintf("   %-48s | Slope = %s (P>0: %.4f) | SS6-SS1 = %s (P>0: %.4f)\n",
+              r$Metric, r$Slope_per_Item, r$P_Slope_gt_0, r$Diff_SS6_minus_SS1, r$P_SS6_gt_SS1))
+}
+```

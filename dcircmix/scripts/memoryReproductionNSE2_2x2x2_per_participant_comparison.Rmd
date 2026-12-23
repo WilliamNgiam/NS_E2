@@ -1,0 +1,1207 @@
+---
+title: "NS_E2 Masked-Gabor Orientation Working Memory: Per-Participant 2 × 2 × 2 Factorial Model Comparison (Fixed vs. Variable Precision × Swaps × Guessing)"
+author: "William XQ Ngiam"
+date: "`r Sys.Date()`"
+knit: (function(input, encoding = "UTF-8") rmarkdown::render(input, encoding = encoding, output_dir = here::here("dcircmix", "outputs", "knits"), envir = new.env(parent = globalenv())))
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    code_folding: show
+---
+
+## Overview
+
+This report replicates the full **$2 \times 2 \times 2$ factorial model comparison** (`Fixed [EP] vs. Variable Precision [VP, shared tau]` $\times$ `No-Swap vs. Swap` $\times$ `No-Guess vs. Guess`) **independently for each of the 5 NS_E2 participants** (`BB`, `EM`, `MB`, `NS`, `WN`; 5 sessions × 600 trials = **$3{,}000$ trials per participant**, $500$ trials per set size across Set Sizes 1–6; **$15{,}000$ total trials**; $5 \times 8 = 40$ total MCMC fits), using the custom C++ JAGS 4.x module **`jags-circmix`** (`dcircmix` and `dcircmix_vp`). Unlike Experiment 1 (unmasked oriented lines), NS_E2 uses **masked orientation Gabor gratings** to eliminate visual aftereffects and bring low-set-size performance off ceiling.
+
+> **Data provenance note:** To avoid any dependence on column 1 (`id`) in exported CSVs, the loader identifies participants strictly from CSV filename prefixes (`BB`, `EM`, `MB`, `NS`, `WN`) and assigns canonical IDs `1..5`.
+
+### Why Per-Participant Fitting Matters
+
+When trials are pooled across participants with different individual memory precisions $\sigma_{s,k}$ or different individual orientation bias profiles $\mu_{s, 1:72}$, **between-participant heterogeneity itself creates a scale mixture of Normals** — inflating heavy tails and apparent precision variability $\tau$ even if every individual had fixed precision. Fitting all 8 models separately per participant (with each participant estimating their own 72-bin representational geometry $\mu_{s, 1:72}$ shared across Set Sizes 1–6, individual set-size scales $\sigma_{s, 1:6}$, and individual shared Gamma scale $\tau_s$) cleanly resolves four core questions:
+
+1. **Within-subject Variable Precision vs. Between-subject Heterogeneity:** How much of any pooled VP advantage persists *within* individual participants once between-participant precision differences are removed, and how does summed independent-subject $\sum_s \text{ELPD}_s$ compare to pooled $\text{ELPD}_{\text{pooled}}$ on the exact same $15{,}000$ trials?
+2. **Individual Differences in Guessing & Swaps Under VP:** Do non-target swaps or uniform guessing survive within individual participants under Variable Precision once masked Gabor stimuli bring performance off ceiling, or do participants differ qualitatively in which mechanisms are supported?
+3. **Prior-Compatible Exact Inference:** Every participant uses the **exact same 8 JAGS model files and neutral Dirichlet / half-Cauchy($50$) priors** as the pooled $2 \times 2 \times 2$ comparison (`CFG_BYSS`: $4 \times [1{,}000\text{ adapt} + 3{,}000\text{ burnin} + 2{,}000 \times \text{thin } 5] = 8{,}000$ joint posterior draws per model), enabling exact pointwise PSIS-LOO, WAIC, DIC, two-sided KL sandwich Bayes factors for guessing, and boundary-reflected Savage–Dickey diagnostics on $\tau_s$.
+4. **Individual Representational Geometry ($\mu_{s, 1:72}$):** Is each participant's recovered orientation warping profile invariant across all 8 models, and how consistent are cardinal repulsion amplitudes ($a_{4,s}$) across individuals under masked Gabor gratings?
+
+---
+
+## Setup & Empirical Participant Overview
+
+```{r setup, message = FALSE, warning = FALSE}
+library(rjags)
+library(tidyverse)
+library(coda)
+library(here)
+library(parallel)
+library(digest)
+library(svglite)
+library(loo)
+library(patchwork)
+
+here::i_am("dcircmix/scripts/memoryReproductionNSE2_2x2x2_per_participant_comparison.Rmd")
+source(here::here("dcircmix", "scripts", "factorial_2x2x2_helpers.R"))
+
+sessionInfo()
+set.seed(20261211)
+
+knitr::opts_knit$set(root.dir = here::here())
+knitr::opts_chunk$set(comment = NA, fig.width = 10.5, fig.height = 6.2)
+
+mcmc_pool_dir <- here::here("dcircmix", "outputs", "mcmc")
+mcmc_bypp_dir <- here::here("dcircmix", "outputs", "mcmc", "by_participant")
+knit_dir      <- here::here("dcircmix", "outputs", "knits")
+fig_dir       <- here::here("dcircmix", "outputs", "figures", "factorial_2x2x2_per_participant")
+tab_dir       <- here::here("dcircmix", "outputs", "tables", "factorial_2x2x2_per_participant")
+dir.create(mcmc_bypp_dir, showWarnings = FALSE, recursive = TRUE)
+dir.create(knit_dir,      showWarnings = FALSE, recursive = TRUE)
+dir.create(fig_dir,       showWarnings = FALSE, recursive = TRUE)
+dir.create(tab_dir,       showWarnings = FALSE, recursive = TRUE)
+
+ensure_circmix_module()
+
+# Evaluation settings
+use_cached_mcmc <- TRUE
+n_ll_draws      <- 1000L  # Thinned draws per fit for exact pointwise LOO/WAIC matrices
+n_bf_draws      <- 250L   # Thinned draws per fit for exact 1-D KL sandwich BF quadrature
+n_ppc_draws     <- 30L    # Posterior predictive replications per fit
+
+save_fig <- function(plot_obj, name_stem, width = 10.5, height = 6.2, dpi = 300) {
+  ggsave(
+    file.path(fig_dir, paste0(name_stem, ".png")),
+    plot = plot_obj, width = width, height = height, dpi = dpi, bg = "white"
+  )
+  ggsave(
+    file.path(fig_dir, paste0(name_stem, ".svg")),
+    plot = plot_obj, device = svglite::svglite, width = width, height = height, bg = "white"
+  )
+}
+
+dobj_pooled <- load_ns_factorial_data()
+p_bundles   <- load_ns_per_participant_data()
+pids        <- names(p_bundles)
+
+specs_pooled <- get_factorial_2x2x2_specs(dobj_pooled)
+model_ids    <- names(specs_pooled)
+specs_by_pp  <- lapply(pids, function(pid) get_participant_factorial_specs(p_bundles[[pid]], cfg = CFG_BYSS))
+names(specs_by_pp) <- pids
+
+# Empirical participant summary table
+emp_pp_tbl <- purrr::map_dfr(pids, function(pid) {
+  pb <- p_bundles[[pid]]
+  e1 <- pb$ss_blocks$ss1$error_deg
+  e6 <- pb$ss_blocks$ss6$error_deg
+  csd_fn <- function(e) {
+    R <- sqrt(mean(cos(e * pi / 90))^2 + mean(sin(e * pi / 90))^2)
+    sqrt(-2 * log(max(R, 1e-12))) * 90 / pi
+  }
+  t_bins <- tabulate(pb$s_pooled[, 1L], nbins = N_STIMULI)
+  tibble(
+    PID               = pid,
+    ID_Num            = pb$id_num,
+    Sessions          = pb$n_sessions,
+    Trials            = pb$nTrials_total,
+    Trials_per_SS     = pb$ss_blocks$ss1$nTrials,
+    Min_Bin_N         = min(t_bins),
+    Med_Bin_N         = median(t_bins),
+    CircSD_SS1_deg    = csd_fn(e1),
+    CircSD_SS6_deg    = csd_fn(e6),
+    Peak_lt5deg_SS1   = mean(abs(e1) < 5.0),
+    Tail_gt45deg_SS6  = mean(abs(e6) > 45.0),
+    Excess_Kurt_SS1   = mean((e1 - mean(e1))^4) / (var(e1)^2) - 3.0
+  )
+})
+
+pid_strip_map <- setNames(
+  sprintf("Participant %s (N = %s)", emp_pp_tbl$PID, scales::comma(emp_pp_tbl$Trials)),
+  emp_pp_tbl$PID
+)
+pid_strip_levels <- unname(pid_strip_map[pids])
+
+knitr::kable(
+  emp_pp_tbl %>% mutate(across(c(CircSD_SS1_deg, CircSD_SS6_deg, Excess_Kurt_SS1), ~ round(.x, 2)),
+                        across(c(Peak_lt5deg_SS1, Tail_gt45deg_SS6), ~ round(.x, 3))),
+  caption = sprintf("NS_E2 Empirical Summary by Participant (%d Participants, %s Total Trials Balanced Across Set Sizes 1–6)",
+                    length(pids), scales::comma(dobj_pooled$nTrials_total))
+)
+```
+
+---
+
+## Part 1: Convergence Diagnostics & Exact Deviance Verification (All 40 Fits)
+
+```{r load-all-fits-and-pooled, message = FALSE}
+# Load all 40 per-participant fits (from hash-verified caches)
+fits_pp <- vector("list", length(pids)); names(fits_pp) <- pids
+mcmc_pp <- vector("list", length(pids)); names(mcmc_pp) <- pids
+
+for (pid in pids) {
+  pid_dir <- file.path(mcmc_bypp_dir, pid)
+  fits_pp[[pid]] <- vector("list", length(model_ids)); names(fits_pp[[pid]]) <- model_ids
+  mcmc_pp[[pid]] <- vector("list", length(model_ids)); names(mcmc_pp[[pid]]) <- model_ids
+  for (mid in model_ids) {
+    res <- run_or_load_factorial_model(specs_by_pp[[pid]][[mid]], mcmc_dir = pid_dir, use_cached_mcmc = use_cached_mcmc)
+    fits_pp[[pid]][[mid]] <- res
+    mcmc_pp[[pid]][[mid]] <- unwrap_mu_mcmc(res$mcmc)
+  }
+}
+
+# Also load the 8 existing pooled fits for direct Pooled vs. Summed-Independent ELPD comparison
+mcmc_pooled <- vector("list", length(model_ids)); names(mcmc_pooled) <- model_ids
+for (mid in model_ids) {
+  res <- run_or_load_factorial_model(specs_pooled[[mid]], mcmc_dir = mcmc_pool_dir, use_cached_mcmc = TRUE)
+  mcmc_pooled[[mid]] <- unwrap_mu_mcmc(res$mcmc)
+}
+
+conv_48_tbl <- purrr::map_dfr(pids, function(pid) {
+  purrr::map_dfr(model_ids, function(mid) {
+    sp <- specs_by_pp[[pid]][[mid]]
+    summarize_convergence(mcmc_pp[[pid]][[mid]], sp$short_label) %>%
+      mutate(
+        PID     = pid,
+        ModelID = mid,
+        Fit_Min = round(if (!is.null(fits_pp[[pid]][[mid]]$elapsed_sec)) fits_pp[[pid]][[mid]]$elapsed_sec / 60 else NA_real_, 1)
+      ) %>%
+      select(PID, Model, ModelID, Draws, Max_Rhat, Worst_Rhat_Param, Min_ESS, Worst_ESS_Param, Fit_Min)
+  })
+})
+readr::write_csv(conv_48_tbl, file.path(tab_dir, "01_convergence_40_models.csv"))
+
+conv_by_pid_summary <- conv_48_tbl %>%
+  group_by(PID) %>%
+  summarise(
+    Models_Fit     = n(),
+    Worst_Max_Rhat = max(Max_Rhat),
+    Worst_Model_Rh = Model[which.max(Max_Rhat)],
+    Worst_Min_ESS  = min(Min_ESS),
+    Worst_Model_ES = Model[which.min(Min_ESS)],
+    Total_Fit_Min  = sum(Fit_Min, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  conv_by_pid_summary %>% mutate(Worst_Max_Rhat = round(Worst_Max_Rhat, 4), Worst_Min_ESS = round(Worst_Min_ESS, 0)),
+  caption = "Per-Participant Worst-Case Convergence Summary Across All 8 Models (Full 40-Row Table Saved to CSV)"
+)
+
+knitr::kable(
+  conv_48_tbl %>%
+    select(PID, Model, Max_Rhat, Worst_Rhat_Param, Min_ESS, Worst_ESS_Param, Fit_Min) %>%
+    mutate(Max_Rhat = round(Max_Rhat, 4), Min_ESS = round(Min_ESS, 0)),
+  caption = "Complete MCMC Convergence Diagnostics Across All 40 Per-Participant Fits (CFG_BYSS: 4 x 2,000 x thin 5)"
+)
+```
+
+```{r eval-pointwise-loglik-48}
+eval_pp <- vector("list", length(pids)); names(eval_pp) <- pids
+for (pid in pids) {
+  eval_pp[[pid]] <- vector("list", length(model_ids)); names(eval_pp[[pid]]) <- model_ids
+  for (mid in model_ids) {
+    eval_pp[[pid]][[mid]] <- eval_factorial_model_loglik(
+      mcmc_obj  = mcmc_pp[[pid]][[mid]],
+      spec      = specs_by_pp[[pid]][[mid]],
+      ss_blocks = p_bundles[[pid]]$ss_blocks,
+      n_draws   = n_ll_draws
+    )
+  }
+}
+
+eval_pooled <- vector("list", length(model_ids)); names(eval_pooled) <- model_ids
+for (mid in model_ids) {
+  eval_pooled[[mid]] <- eval_factorial_model_loglik(
+    mcmc_obj  = mcmc_pooled[[mid]],
+    spec      = specs_pooled[[mid]],
+    ss_blocks = dobj_pooled$ss_blocks,
+    n_draws   = n_ll_draws
+  )
+}
+
+dev_check_48 <- purrr::map_dfr(pids, function(pid) {
+  purrr::map_dfr(model_ids, function(mid) {
+    ev <- eval_pp[[pid]][[mid]]
+    dev_jags    <- ev$draws[, "deviance"]
+    dev_r_exact <- -2 * rowSums(ev$log_lik)
+    tibble(
+      PID           = pid,
+      Model         = specs_by_pp[[pid]][[mid]]$short_label,
+      Mean_Dev_JAGS = mean(dev_jags),
+      Mean_Dev_R    = mean(dev_r_exact),
+      Max_Abs_Diff  = max(abs(dev_jags - dev_r_exact))
+    )
+  })
+})
+readr::write_csv(dev_check_48, file.path(tab_dir, "02_deviance_exactness_40_models.csv"))
+
+cat(sprintf(
+  "Exactness check across all %d per-participant fits (%d draws each; %s total trials): max |Dev_JAGS - Dev_R| = %.2e\n",
+  nrow(dev_check_48), n_ll_draws, scales::comma(dobj_pooled$nTrials_total), max(dev_check_48$Max_Abs_Diff)
+))
+stopifnot(max(dev_check_48$Max_Abs_Diff) < 1e-4)
+```
+
+---
+
+## Part 2: Per-Participant & Group-Aggregated 2 × 2 × 2 Model Selection
+
+### 2A. Per-Participant 8-Model PSIS-LOO, WAIC, DIC, & Pseudo-BMA+ Ranking
+
+```{r loo-waic-dic-per-participant, warning = FALSE, fig.width = 11.5, fig.height = 7.4}
+compute_loo_waic <- function(ll_mat, chain_id) {
+  col_max  <- apply(ll_mat, 2L, max)
+  lik_norm <- exp(sweep(ll_mat, 2L, col_max, "-"))
+  r_eff    <- loo::relative_eff(lik_norm, chain_id = chain_id, cores = min(4L, parallel::detectCores()))
+  loo_res  <- loo::loo(ll_mat, r_eff = r_eff, cores = min(4L, parallel::detectCores()))
+  waic_res <- loo::waic(ll_mat)
+  list(loo = loo_res, waic = waic_res)
+}
+
+extract_loo_cmp_df <- function(cmp_obj) {
+  if (is.data.frame(cmp_obj)) {
+    tibble::tibble(
+      id        = as.character(cmp_obj$model),
+      elpd_diff = as.numeric(cmp_obj$elpd_diff),
+      se_diff   = as.numeric(cmp_obj$se_diff)
+    )
+  } else {
+    tibble::tibble(
+      id        = rownames(cmp_obj),
+      elpd_diff = as.numeric(cmp_obj[, "elpd_diff"]),
+      se_diff   = as.numeric(cmp_obj[, "se_diff"])
+    )
+  }
+}
+
+ic_pp  <- vector("list", length(pids)); names(ic_pp)  <- pids
+dic_pp <- vector("list", length(pids)); names(dic_pp) <- pids
+winner_by_pid <- character(length(pids)); names(winner_by_pid) <- pids
+
+summary_48_tbl <- purrr::map_dfr(pids, function(pid) {
+  ic_list <- lapply(model_ids, function(mid) {
+    compute_loo_waic(eval_pp[[pid]][[mid]]$log_lik, eval_pp[[pid]][[mid]]$chain_id)
+  })
+  names(ic_list) <- model_ids
+  ic_pp[[pid]] <<- ic_list
+
+  loo_objs <- lapply(model_ids, function(mid) {
+    obj <- ic_list[[mid]]$loo
+    attr(obj, "model_name") <- mid
+    obj
+  })
+  names(loo_objs) <- model_ids
+
+  cmp_df <- extract_loo_cmp_df(loo::loo_compare(loo_objs))
+  w_pbma <- as.numeric(loo::loo_model_weights(loo_objs, method = "pseudobma", BB = TRUE))
+  names(w_pbma) <- model_ids
+  winner_by_pid[pid] <<- cmp_df$id[1L]
+
+  dic_df <- purrr::map_dfr(model_ids, function(mid) {
+    D_bar_theta <- eval_D_at_posterior_mean_factorial(
+      mcmc_pp[[pid]][[mid]], specs_by_pp[[pid]][[mid]], p_bundles[[pid]]$ss_blocks
+    )
+    compute_dic_summary(mcmc_pp[[pid]][[mid]], D_bar_theta, specs_by_pp[[pid]][[mid]]$short_label) %>%
+      mutate(id = mid)
+  })
+  dic_pp[[pid]] <<- dic_df
+
+  purrr::map_dfr(seq_len(nrow(cmp_df)), function(r_i) {
+    mid <- cmp_df$id[r_i]
+    sp  <- specs_by_pp[[pid]][[mid]]
+    lo  <- ic_list[[mid]]$loo
+    wa  <- ic_list[[mid]]$waic
+    dc  <- dic_df %>% filter(id == !!mid)
+    tibble(
+      PID             = pid,
+      Rank            = r_i,
+      ModelID         = mid,
+      Model           = sp$short_label,
+      Precision       = sp$precision,
+      Swaps           = sp$swaps,
+      Guessing        = sp$guessing,
+      ELPD_LOO        = lo$estimates["elpd_loo", "Estimate"],
+      dELPD_vs_Best   = cmp_df$elpd_diff[r_i],
+      SE_diff         = cmp_df$se_diff[r_i],
+      p_LOO           = lo$estimates["p_loo", "Estimate"],
+      WAIC            = wa$estimates["waic", "Estimate"],
+      DIC_Spieg       = dc$DIC_Spieg,
+      DIC_Gelman      = dc$DIC_Gelman,
+      PseudoBMA_Wt    = w_pbma[[mid]],
+      Pareto_k_gt_0.7 = sum(lo$diagnostics$pareto_k > 0.7)
+    )
+  })
+})
+readr::write_csv(summary_48_tbl, file.path(tab_dir, "03_model_comparison_per_participant.csv"))
+
+# Compact per-participant winners & top-4 summary
+winners_summary_tbl <- purrr::map_dfr(pids, function(pid) {
+  sub <- summary_48_tbl %>% filter(PID == pid) %>% arrange(Rank)
+  r1 <- sub[1L, ]; r2 <- sub[2L, ]
+  best_ep <- sub %>% filter(Precision == "Fixed (EP)") %>% slice(1L)
+  best_vp <- sub %>% filter(Precision == "Variable (VP)") %>% slice(1L)
+  d_vp_ep_best <- ic_pp[[pid]][[best_vp$ModelID]]$loo$pointwise[, "elpd_loo"] -
+                  ic_pp[[pid]][[best_ep$ModelID]]$loo$pointwise[, "elpd_loo"]
+  tibble(
+    PID                = pid,
+    Winner             = r1$Model,
+    Winner_ELPD        = r1$ELPD_LOO,
+    Runner_Up          = r2$Model,
+    dELPD_2nd          = r2$dELPD_vs_Best,
+    SE_2nd             = r2$SE_diff,
+    Best_VP_vs_Best_EP = sum(d_vp_ep_best),
+    SE_VP_vs_EP        = sqrt(length(d_vp_ep_best) * var(d_vp_ep_best)),
+    z_VP_vs_EP         = Best_VP_vs_Best_EP / SE_VP_vs_EP,
+    Winner_PBMA_Wt     = r1$PseudoBMA_Wt
+  )
+})
+
+knitr::kable(
+  winners_summary_tbl %>% mutate(
+    across(c(Winner_ELPD, dELPD_2nd, SE_2nd, Best_VP_vs_Best_EP, SE_VP_vs_EP, z_VP_vs_EP), ~ round(.x, 2)),
+    Winner_PBMA_Wt = round(Winner_PBMA_Wt, 3)
+  ),
+  caption = "Per-Participant Winning 2 x 2 x 2 Model and Best-VP vs. Best-EP Paired PSIS-LOO Advantage"
+)
+
+# Pivot matrix of dELPD_vs_Best across all 6 participants x 8 models
+delpd_mat_tbl <- summary_48_tbl %>%
+  mutate(cell = ifelse(Rank == 1L, "0.0 (BEST)", sprintf("%.1f (%.1f)", dELPD_vs_Best, SE_diff))) %>%
+  select(Model, PID, cell) %>%
+  pivot_wider(names_from = PID, values_from = cell)
+
+knitr::kable(
+  delpd_mat_tbl,
+  caption = sprintf("Per-Participant dELPD_LOO (SE) Relative to Each Participant's Best Model Across All %d Subjects x 8 Cells", length(pids))
+)
+
+# Figure 1: Facetted zoom of competitive models (excluding EP_NoSwap_NoGuess outlier cell)
+model_order_short <- c(
+  "VP / Swap / Guess", "VP / No-Swap / Guess",
+  "VP / Swap / No-Guess", "VP / No-Swap / No-Guess",
+  "EP / Swap / Guess", "EP / No-Swap / Guess",
+  "EP / Swap / No-Guess"
+)
+plot_pp_elpd <- summary_48_tbl %>%
+  filter(ModelID != "EP_NoSwap_NoGuess") %>%
+  mutate(
+    Model_f = factor(Model, levels = rev(model_order_short)),
+    PID_lbl = factor(pid_strip_map[PID], levels = pid_strip_levels)
+  )
+
+p_pp_elpd <- ggplot(plot_pp_elpd, aes(x = dELPD_vs_Best, y = Model_f, colour = Precision, shape = Swaps)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey45") +
+  geom_errorbarh(
+    aes(xmin = dELPD_vs_Best - 1.96 * SE_diff, xmax = dELPD_vs_Best + 1.96 * SE_diff),
+    height = 0.25, linewidth = 0.72
+  ) +
+  geom_point(size = 2.6) +
+  facet_wrap(~ PID_lbl, ncol = 2, scales = "free_x") +
+  scale_colour_manual(values = c("Fixed (EP)" = "#D55E00", "Variable (VP)" = "#0072B2")) +
+  labs(
+    title    = "NS_E2 Per-Participant 2 × 2 × 2 Model Comparison: PSIS-LOO Relative to Each Subject's Winner",
+    subtitle = "Error bars: \u00b11.96 SE paired difference vs. participant's top model (EP/No-Swap/No-Guess omitted for readability)",
+    x = "\u0394ELPD_LOO relative to participant's best model (0 = best)", y = NULL,
+    colour = "Precision", shape = "Swaps"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+print(p_pp_elpd)
+save_fig(p_pp_elpd, "01_per_participant_elpd_ranking", width = 11.5, height = 7.4)
+```
+
+### 2B. Summed Independent-Participant vs. Pooled Benchmark (Isolating Between-Subject Heterogeneity)
+
+Because the 5 independent participant datasets partition the exact same $15{,}000$ trials, summing pointwise `elpd_loo` across the 5 independent fits yields an apples-to-apples predictive comparison against the 8 pooled fits.
+
+```{r summed-indep-vs-pooled, warning = FALSE, fig.width = 11, fig.height = 5.6}
+ic_pooled <- lapply(model_ids, function(mid) {
+  compute_loo_waic(eval_pooled[[mid]]$log_lik, eval_pooled[[mid]]$chain_id)
+})
+names(ic_pooled) <- model_ids
+
+# Combine pointwise elpd_loo across all 6 independent participants (18,000 trials in PID order)
+pt_indep_list <- lapply(model_ids, function(mid) {
+  unlist(lapply(pids, function(pid) ic_pp[[pid]][[mid]]$loo$pointwise[, "elpd_loo"]), use.names = FALSE)
+})
+names(pt_indep_list) <- model_ids
+
+indep_sums <- vapply(pt_indep_list, sum, numeric(1L))
+best_indep_id <- names(which.max(indep_sums))
+
+indep_vs_pooled_tbl <- purrr::map_dfr(model_ids, function(mid) {
+  sp <- specs_pooled[[mid]]
+  pt_ind <- pt_indep_list[[mid]]
+  d_best <- pt_ind - pt_indep_list[[best_indep_id]]
+  elpd_ind <- sum(pt_ind)
+  se_ind   <- sqrt(length(pt_ind) * var(pt_ind))
+  p_loo_ind <- sum(vapply(pids, function(pid) ic_pp[[pid]][[mid]]$loo$estimates["p_loo", "Estimate"], numeric(1L)))
+  waic_ind  <- sum(vapply(pids, function(pid) ic_pp[[pid]][[mid]]$waic$estimates["waic", "Estimate"], numeric(1L)))
+  dic_ind   <- sum(vapply(pids, function(pid) dic_pp[[pid]] %>% filter(id == !!mid) %>% pull(DIC_Spieg), numeric(1L)))
+
+  elpd_pool <- ic_pooled[[mid]]$loo$estimates["elpd_loo", "Estimate"]
+  se_pool   <- ic_pooled[[mid]]$loo$estimates["elpd_loo", "SE"]
+  p_loo_pool <- ic_pooled[[mid]]$loo$estimates["p_loo", "Estimate"]
+
+  tibble(
+    ModelID           = mid,
+    Model             = sp$short_label,
+    Precision         = sp$precision,
+    Swaps             = sp$swaps,
+    Guessing          = sp$guessing,
+    Indep_ELPD_Sum    = elpd_ind,
+    Indep_dELPD_Best  = sum(d_best),
+    Indep_SE_diff     = if (mid == best_indep_id) 0.0 else sqrt(length(d_best) * var(d_best)),
+    Indep_p_LOO_Sum   = p_loo_ind,
+    Indep_WAIC_Sum    = waic_ind,
+    Indep_DIC_Sum     = dic_ind,
+    Pooled_ELPD       = elpd_pool,
+    Pooled_p_LOO      = p_loo_pool,
+    Gain_Indep_m_Pool = elpd_ind - elpd_pool
+  )
+}) %>%
+  arrange(desc(Indep_ELPD_Sum))
+
+readr::write_csv(indep_vs_pooled_tbl, file.path(tab_dir, "04_summed_indep_vs_pooled.csv"))
+
+knitr::kable(
+  indep_vs_pooled_tbl %>%
+    select(-ModelID, -Precision, -Swaps, -Guessing) %>%
+    mutate(across(-Model, ~ round(.x, 2))),
+  caption = sprintf("Group-Aggregated Independent-Participant (%d Subjects, %s Trials) vs. Pooled Model Comparison on Identical Trials",
+                    length(pids), scales::comma(dobj_pooled$nTrials_total))
+)
+
+# Direct Pooled vs. Individual VP-EP decomposition across all 4 (Swaps x Guessing) strata
+vp_ep_decomp_tbl <- tribble(
+  ~Stratum,             ~id_vp,              ~id_ep,
+  "No-Swap / No-Guess", "VP_NoSwap_NoGuess", "EP_NoSwap_NoGuess",
+  "No-Swap / Guess",    "VP_NoSwap_Guess",   "EP_NoSwap_Guess",
+  "Swap / No-Guess",    "VP_Swap_NoGuess",   "EP_Swap_NoGuess",
+  "Swap / Guess",       "VP_Swap_Guess",     "EP_Swap_Guess"
+) %>%
+  purrr::pmap_dfr(function(Stratum, id_vp, id_ep) {
+    d_pool <- ic_pooled[[id_vp]]$loo$pointwise[, "elpd_loo"] - ic_pooled[[id_ep]]$loo$pointwise[, "elpd_loo"]
+    d_ind  <- pt_indep_list[[id_vp]] - pt_indep_list[[id_ep]]
+    tibble(
+      Stratum         = Stratum,
+      Pooled_VP_m_EP  = sum(d_pool),
+      Pooled_SE       = sqrt(length(d_pool) * var(d_pool)),
+      Pooled_z        = Pooled_VP_m_EP / Pooled_SE,
+      Indep_VP_m_EP   = sum(d_ind),
+      Indep_SE        = sqrt(length(d_ind) * var(d_ind)),
+      Indep_z         = Indep_VP_m_EP / Indep_SE,
+      Pct_Within_Subj = 100 * Indep_VP_m_EP / Pooled_VP_m_EP
+    )
+  })
+
+knitr::kable(
+  vp_ep_decomp_tbl %>% mutate(across(-Stratum, ~ round(.x, 2))),
+  caption = "Decomposition of the VP - EP Advantage: Pooled vs. Summed Independent-Participant Fits (% Retaining Within Subjects)"
+)
+
+# Figure 2: Pooled vs. Summed Independent ELPD + VP-EP decomposition
+p_ind_vs_pool <- indep_vs_pooled_tbl %>%
+  filter(ModelID != "EP_NoSwap_NoGuess") %>%
+  select(Model, Precision, Indep_ELPD_Sum, Pooled_ELPD) %>%
+  pivot_longer(c(Indep_ELPD_Sum, Pooled_ELPD), names_to = "Scope", values_to = "ELPD") %>%
+  mutate(
+    Scope   = recode(Scope, Indep_ELPD_Sum = sprintf("Per-Participant Sum (%d indep.)", length(pids)), Pooled_ELPD = "Pooled Across Subjects"),
+    Model_f = factor(Model, levels = rev(model_order_short))
+  ) %>%
+  ggplot(aes(x = ELPD, y = Model_f, colour = Precision, shape = Scope)) +
+  geom_line(aes(group = Model_f), colour = "grey65", linewidth = 0.7) +
+  geom_point(size = 3.2) +
+  scale_colour_manual(values = c("Fixed (EP)" = "#D55E00", "Variable (VP)" = "#0072B2")) +
+  labs(
+    title    = sprintf("NS_E2 Per-Participant Independent Fits vs. Pooled Group Fits (%s Trials)", scales::comma(dobj_pooled$nTrials_total)),
+    subtitle = "Comparing summed independent per-participant ELPD against pooled group fits across all competitive models",
+    x = sprintf("Total ELPD_LOO across all %s trials (higher = better)", scales::comma(dobj_pooled$nTrials_total)), y = NULL,
+    colour = "Precision", shape = "Estimation Scope"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom", legend.box = "vertical")
+
+print(p_ind_vs_pool)
+save_fig(p_ind_vs_pool, "02_pooled_vs_independent_elpd", width = 10.5, height = 5.4)
+```
+
+### 2C. All 12 Matched Factorial Edge Contrasts per Participant
+
+```{r edge-contrasts-per-participant, fig.width = 11.5, fig.height = 7.4}
+edge_defs <- tribble(
+  ~id_alt,            ~id_null,            ~Factor,                       ~Stratum,
+  "VP_NoSwap_NoGuess", "EP_NoSwap_NoGuess", "Precision (VP - EP)",        "No-Swap / No-Guess",
+  "VP_NoSwap_Guess",   "EP_NoSwap_Guess",   "Precision (VP - EP)",        "No-Swap / Guess",
+  "VP_Swap_NoGuess",   "EP_Swap_NoGuess",   "Precision (VP - EP)",        "Swap / No-Guess",
+  "VP_Swap_Guess",     "EP_Swap_Guess",     "Precision (VP - EP)",        "Swap / Guess",
+  "EP_Swap_NoGuess",   "EP_NoSwap_NoGuess", "Swaps (Swap - NoSwap)",      "EP / No-Guess",
+  "EP_Swap_Guess",     "EP_NoSwap_Guess",   "Swaps (Swap - NoSwap)",      "EP / Guess",
+  "VP_Swap_NoGuess",   "VP_NoSwap_NoGuess", "Swaps (Swap - NoSwap)",      "VP / No-Guess",
+  "VP_Swap_Guess",     "VP_NoSwap_Guess",   "Swaps (Swap - NoSwap)",      "VP / Guess",
+  "EP_NoSwap_Guess",   "EP_NoSwap_NoGuess", "Guessing (Guess - NoGuess)", "EP / No-Swap",
+  "EP_Swap_Guess",     "EP_Swap_NoGuess",   "Guessing (Guess - NoGuess)", "EP / Swap",
+  "VP_NoSwap_Guess",   "VP_NoSwap_NoGuess", "Guessing (Guess - NoGuess)", "VP / No-Swap",
+  "VP_Swap_Guess",     "VP_Swap_NoGuess",   "Guessing (Guess - NoGuess)", "VP / Swap"
+)
+
+edge_pp_tbl <- purrr::map_dfr(pids, function(pid) {
+  purrr::pmap_dfr(edge_defs, function(id_alt, id_null, Factor, Stratum) {
+    d_vec <- ic_pp[[pid]][[id_alt]]$loo$pointwise[, "elpd_loo"] -
+             ic_pp[[pid]][[id_null]]$loo$pointwise[, "elpd_loo"]
+    d_sum <- sum(d_vec)
+    d_se  <- sqrt(length(d_vec) * var(d_vec))
+    tibble(
+      PID     = pid,
+      Factor  = Factor,
+      Stratum = Stratum,
+      dELPD   = d_sum,
+      SE      = d_se,
+      z       = d_sum / d_se
+    )
+  })
+})
+readr::write_csv(edge_pp_tbl, file.path(tab_dir, "05_edge_contrasts_per_participant.csv"))
+
+edge_group_tbl <- edge_pp_tbl %>%
+  group_by(Factor, Stratum) %>%
+  summarise(
+    Sum_dELPD     = sum(dELPD),
+    Combined_SE   = sqrt(sum(SE^2)),
+    Group_z       = Sum_dELPD / Combined_SE,
+    N_pos         = sum(dELPD > 0),
+    N_z_gt_2      = sum(z > 2.0),
+    N_z_lt_neg2   = sum(z < -2.0),
+    Min_PP_dELPD  = min(dELPD),
+    Max_PP_dELPD  = max(dELPD),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  edge_group_tbl %>% mutate(across(c(Sum_dELPD, Combined_SE, Group_z, Min_PP_dELPD, Max_PP_dELPD), ~ round(.x, 2))),
+  caption = sprintf("Group-Aggregated 12 Matched Edge Contrasts Across the %d Independent Participants (Positive = Favors Expanded Level)", length(pids))
+)
+
+# Per-participant matrix for the key focal edges
+edge_wide_tbl <- edge_pp_tbl %>%
+  mutate(cell = sprintf("%+.1f (z=%+.1f)", dELPD, z)) %>%
+  select(Factor, Stratum, PID, cell) %>%
+  pivot_wider(names_from = PID, values_from = cell)
+
+knitr::kable(
+  edge_wide_tbl,
+  caption = "Per-Participant Matched Edge Contrasts: dELPD (z-score) Across All 12 Edges of the 2 x 2 x 2 Cube"
+)
+
+# Figure 3: 3 x 3 matched factorial contrasts per participant (explicit row order: Precision, Swaps, Guessing)
+edge_plot_order <- c(
+  "Precision (VP - EP)\n[No-Swap / Guess]",
+  "Precision (VP - EP)\n[Swap / No-Guess]",
+  "Precision (VP - EP)\n[Swap / Guess]",
+  "Swaps (Swap - NoSwap)\n[EP / Guess]",
+  "Swaps (Swap - NoSwap)\n[VP / No-Guess]",
+  "Swaps (Swap - NoSwap)\n[VP / Guess]",
+  "Guessing (Guess - NoGuess)\n[EP / Swap]",
+  "Guessing (Guess - NoGuess)\n[VP / No-Swap]",
+  "Guessing (Guess - NoGuess)\n[VP / Swap]"
+)
+
+focal_edges_plot <- edge_pp_tbl %>%
+  mutate(Edge_Label_raw = paste0(Factor, "\n[", Stratum, "]")) %>%
+  filter(Edge_Label_raw %in% edge_plot_order) %>%
+  mutate(
+    Edge_Label = factor(Edge_Label_raw, levels = edge_plot_order),
+    PID_f      = factor(PID, levels = rev(pids))
+  )
+
+factor_pal <- c(
+  "Precision (VP - EP)"        = "#0072B2",
+  "Swaps (Swap - NoSwap)"      = "#009E73",
+  "Guessing (Guess - NoGuess)" = "#D55E00"
+)
+
+p_edge_pp <- ggplot(focal_edges_plot, aes(x = dELPD, y = PID_f, colour = Factor)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey45") +
+  geom_errorbarh(aes(xmin = dELPD - 1.96 * SE, xmax = dELPD + 1.96 * SE), height = 0.25, linewidth = 0.78) +
+  geom_point(size = 2.6) +
+  facet_wrap(~ Edge_Label, scales = "free_x", ncol = 3) +
+  scale_colour_manual(values = factor_pal) +
+  labs(
+    title    = bquote("NS_E2 Per-Participant Matched Factorial Contrasts (" * Delta * "ELPD"[LOO] ~ "\u00b1 1.96 SE)"),
+    subtitle = "Positive values favor Variable Precision (top row), Swaps (middle row), or Uniform Guessing (bottom row)",
+    x = bquote(Delta * "ELPD"[LOO] ~ "(3,000 trials/participant)"), y = "Participant"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+print(p_edge_pp)
+save_fig(p_edge_pp, "03_edge_contrasts_by_participant", width = 11.5, height = 7.8)
+```
+
+### 2D. Exact Nested Bayes Factors per Participant (KL Sandwich on Guessing & Savage–Dickey on $\tau_s$)
+
+```{r nested-bayes-factors-per-participant}
+sub_idx <- unique(round(seq(1, n_ll_draws, length.out = min(n_bf_draws, n_ll_draws))))
+ln10    <- log(10)
+
+guess_pairs <- tribble(
+  ~Stratum,        ~id_h0,              ~id_h1,            ~has_swap,
+  "EP / No-Swap",  "EP_NoSwap_NoGuess", "EP_NoSwap_Guess", FALSE,
+  "EP / Swap",     "EP_Swap_NoGuess",   "EP_Swap_Guess",   TRUE,
+  "VP / No-Swap",  "VP_NoSwap_NoGuess", "VP_NoSwap_Guess", FALSE,
+  "VP / Swap",     "VP_Swap_NoGuess",   "VP_Swap_Guess",   TRUE
+)
+
+kl_guess_pp <- purrr::map_dfr(pids, function(pid) {
+  purrr::pmap_dfr(guess_pairs, function(Stratum, id_h0, id_h1, has_swap) {
+    bf_h0 <- matrix(0.0, nrow = length(sub_idx), ncol = 6L)
+    bf_h1 <- matrix(0.0, nrow = length(sub_idx), ncol = 6L)
+    for (k in 1:6) {
+      b_k <- if (!has_swap || k == 1L) 1.0 else 2.0
+      bf_h0[, k] <- vapply(sub_idx, function(i) log_cond_bf_1d_logspace(eval_pp[[pid]][[id_h0]]$log_q_by_ss[[k]][i, ], b_k), numeric(1L))
+      bf_h1[, k] <- vapply(sub_idx, function(i) log_cond_bf_1d_logspace(eval_pp[[pid]][[id_h1]]$log_q_by_ss[[k]][i, ], b_k), numeric(1L))
+    }
+    tibble(
+      PID             = pid,
+      Stratum         = Stratum,
+      Lower_log10BF10 = mean(rowSums(bf_h0)) / ln10,
+      Upper_log10BF10 = mean(rowSums(bf_h1)) / ln10
+    )
+  })
+})
+
+kl_guess_group <- kl_guess_pp %>%
+  group_by(Stratum) %>%
+  summarise(
+    PID             = sprintf("SUM (%d Indep.)", length(pids)),
+    Lower_log10BF10 = sum(Lower_log10BF10),
+    Upper_log10BF10 = sum(Upper_log10BF10),
+    .groups = "drop"
+  )
+
+kl_guess_wide <- bind_rows(kl_guess_pp, kl_guess_group) %>%
+  mutate(bound_str = sprintf("[%+.1f, %+.1f]", Lower_log10BF10, Upper_log10BF10)) %>%
+  select(Stratum, PID, bound_str) %>%
+  pivot_wider(names_from = PID, values_from = bound_str)
+
+knitr::kable(
+  kl_guess_wide,
+  caption = "Exact Two-Sided KL Sandwich Bounds on log10 BF10 for Uniform Guessing (Guess vs. No-Guess) per Participant"
+)
+
+# Savage-Dickey KDE diagnostics on tau_s across all 4 VP models x 6 participants
+vp_ids <- c("VP_NoSwap_NoGuess", "VP_NoSwap_Guess", "VP_Swap_NoGuess", "VP_Swap_Guess")
+sd_tau_pp <- purrr::map_dfr(pids, function(pid) {
+  purrr::map_dfr(vp_ids, function(mid) {
+    dm   <- do.call(rbind, mcmc_pp[[pid]][[mid]])
+    tv   <- dm[, "tau"]
+    kde0 <- reflected_kde_zero(tv)
+    tibble(
+      PID           = pid,
+      ModelID       = mid,
+      Model         = specs_by_pp[[pid]][[mid]]$short_label,
+      Tau_Median    = median(tv),
+      Tau_CrI_Lo    = quantile(tv, 0.025, names = FALSE),
+      Tau_CrI_Hi    = quantile(tv, 0.975, names = FALSE),
+      Post_KDE_at_0 = kde0,
+      SD_BF10_VP_EP = if (kde0 > 1e-12) TAU_PRIOR_AT_0 / kde0 else Inf
+    )
+  })
+})
+readr::write_csv(
+  bind_rows(
+    kl_guess_pp %>% mutate(Type = "KL_Guess"),
+    sd_tau_pp %>% mutate(Type = "SD_Tau")
+  ),
+  file.path(tab_dir, "06_nested_bayes_factors_per_participant.csv")
+)
+
+sd_tau_wide <- sd_tau_pp %>%
+  mutate(
+    bf_tag = ifelse(is.infinite(SD_BF10_VP_EP), "BF>1e10", sprintf("BF=%.1f", SD_BF10_VP_EP)),
+    cell   = sprintf("%.1f [%.1f, %.1f] (%s)", Tau_Median, Tau_CrI_Lo, Tau_CrI_Hi, bf_tag)
+  ) %>%
+  select(Model, PID, cell) %>%
+  pivot_wider(names_from = PID, values_from = cell)
+
+knitr::kable(
+  sd_tau_wide,
+  caption = "Per-Participant Shared Gamma Scale tau_s Posterior Median [95% CrI] and Savage-Dickey BF10 (VP vs. EP; Prior at 0 = 0.0127)"
+)
+```
+
+---
+
+## Part 3: Individual-Difference Parameter Profiles
+
+### 3A. Shared $\tau_s$ Posteriors & Implied Precision Dispersion $\operatorname{CV}(J_{s,k})$
+
+```{r vp-dispersion-per-participant, fig.width = 11.5, fig.height = 6.8}
+tau_pp_draws <- purrr::map_dfr(pids, function(pid) {
+  purrr::map_dfr(vp_ids, function(mid) {
+    dm <- do.call(rbind, mcmc_pp[[pid]][[mid]])
+    tibble(PID = pid, Model = specs_by_pp[[pid]][[mid]]$short_label, tau = dm[, "tau"])
+  })
+})
+
+vp_disp_pp <- purrr::map_dfr(pids, function(pid) {
+  purrr::map_dfr(vp_ids, function(mid) {
+    dm <- do.call(rbind, mcmc_pp[[pid]][[mid]])
+    tv <- dm[, "tau"]
+    purrr::map_dfr(1:6, function(k) {
+      sv <- dm[, paste0("sigma[", k, "]")]
+      Jb <- 1.0 / (sv * sv)
+      nu <- 2.0 / (sv * sv * tv)
+      cv <- sv * sqrt(tv)
+      tibble(
+        PID      = pid,
+        ModelID  = mid,
+        Model    = specs_by_pp[[pid]][[mid]]$short_label,
+        SetSize  = k,
+        Jbar_med = median(Jb),
+        nu_med   = median(nu),
+        CV_med   = median(cv),
+        CV_lo    = quantile(cv, 0.025, names = FALSE),
+        CV_hi    = quantile(cv, 0.975, names = FALSE)
+      )
+    })
+  })
+})
+readr::write_csv(vp_disp_pp, file.path(tab_dir, "07_vp_dispersion_per_participant.csv"))
+
+vp_pal_4 <- c(
+  "VP / No-Swap / No-Guess" = "#E69F00",
+  "VP / Swap / No-Guess"    = "#009E73",
+  "VP / No-Swap / Guess"    = "#56B4E9",
+  "VP / Swap / Guess"       = "#0072B2"
+)
+
+p_tau_pp <- ggplot(tau_pp_draws %>% mutate(PID_lbl = factor(pid_strip_map[PID], levels = pid_strip_levels)),
+                   aes(x = tau, colour = Model, fill = Model)) +
+  geom_density(alpha = 0.14, linewidth = 0.78) +
+  facet_wrap(~ PID_lbl, scales = "free", ncol = 3) +
+  scale_colour_manual(values = vp_pal_4) +
+  scale_fill_manual(values = vp_pal_4) +
+  guides(colour = guide_legend(nrow = 2), fill = guide_legend(nrow = 2)) +
+  labs(
+    title    = bquote("NS_E2 Per-Participant Posterior of Shared Gamma Precision Scale" ~ tau[s]),
+    subtitle = bquote("All 4 VP models shown; each participant estimates" ~ tau[s] ~ "shared across Set Sizes 1–6 (half-Cauchy scale = 50)"),
+    x = bquote(tau[s] ~ "(rad"^{-2}*")"), y = "Posterior density", colour = NULL, fill = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+print(p_tau_pp)
+save_fig(p_tau_pp, "04_vp_tau_posteriors_by_participant", width = 11.0, height = 6.4)
+
+p_cv_pp <- vp_disp_pp %>%
+  filter(ModelID %in% c("VP_NoSwap_NoGuess", "VP_NoSwap_Guess", "VP_Swap_Guess")) %>%
+  mutate(PID_lbl = factor(pid_strip_map[PID], levels = pid_strip_levels)) %>%
+  ggplot(aes(x = SetSize, y = CV_med, colour = Model, fill = Model)) +
+  geom_ribbon(aes(ymin = CV_lo, ymax = CV_hi), alpha = 0.14, colour = NA) +
+  geom_line(linewidth = 0.82) +
+  geom_point(size = 2.0) +
+  facet_wrap(~ PID_lbl, ncol = 3) +
+  scale_x_continuous(breaks = 1:6) +
+  scale_colour_manual(values = vp_pal_4) +
+  scale_fill_manual(values = vp_pal_4) +
+  labs(
+    title    = bquote("Implied Within-Participant Precision Dispersion" ~ CV(J[list(s, k)]) ~ "Across Set Sizes 1–6"),
+    subtitle = bquote(CV(J[list(s, k)]) == sigma[list(s, k)] * sqrt(tau[s]) ~ "(0 = fixed precision; ribbons = 95% CrI)"),
+    x = "Set size", y = bquote(CV(J[list(s, k)])), colour = NULL, fill = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+print(p_cv_pp)
+save_fig(p_cv_pp, "04b_vp_cv_trajectories_by_participant", width = 11.0, height = 6.2)
+```
+
+### 3B. Per-Participant Parameter Trajectories ($\sigma_{s,k}$, $p_{\text{Swap},s,k}$, $p_{\text{Guess},s,k}$)
+
+```{r parameter-trajectories-per-participant, fig.width = 11.5, fig.height = 8.2}
+traj_pp_df <- purrr::map_dfr(pids, function(pid) {
+  purrr::map_dfr(model_ids, function(mid) {
+    sp  <- specs_by_pp[[pid]][[mid]]
+    dm  <- do.call(rbind, mcmc_pp[[pid]][[mid]])
+    n_d <- nrow(dm)
+    purrr::map_dfr(1:6, function(k) {
+      sig_d <- dm[, paste0("sigma[", k, "]")]
+      pm_d <- if (!sp$has_swap && !sp$has_guess) {
+        rep(1.0, n_d)
+      } else if (sp$has_swap && !sp$has_guess && k == 1L) {
+        rep(1.0, n_d)
+      } else {
+        dm[, paste0("pMem[", k, "]")]
+      }
+      ps_d <- if (sp$has_swap && k >= 2L) dm[, paste0("pSwap[", k, "]")] else rep(0.0, n_d)
+      pg_d <- if (sp$has_guess) dm[, paste0("pGuess[", k, "]")] else rep(0.0, n_d)
+      tibble(
+        PID       = pid,
+        ModelID   = mid,
+        Model     = sp$short_label,
+        Precision = sp$precision,
+        setsize   = k,
+        param     = factor(c("sigma (rad)", "pMem", "pSwap", "pGuess"),
+                           levels = c("sigma (rad)", "pMem", "pSwap", "pGuess")),
+        median    = c(median(sig_d), median(pm_d), median(ps_d), median(pg_d)),
+        low       = c(quantile(sig_d, 0.025, names = FALSE), quantile(pm_d, 0.025, names = FALSE),
+                      quantile(ps_d, 0.025, names = FALSE), quantile(pg_d, 0.025, names = FALSE)),
+        high      = c(quantile(sig_d, 0.975, names = FALSE), quantile(pm_d, 0.975, names = FALSE),
+                      quantile(ps_d, 0.975, names = FALSE), quantile(pg_d, 0.975, names = FALSE))
+      )
+    })
+  })
+})
+readr::write_csv(traj_pp_df, file.path(tab_dir, "08_parameter_trajectories_per_participant.csv"))
+
+# Focal 4-model trajectory plot across all 6 participants
+focal_traj_ids <- c("EP_Swap_Guess", "VP_NoSwap_NoGuess", "VP_NoSwap_Guess", "VP_Swap_Guess")
+focal_traj_pal <- c(
+  "EP / Swap / Guess"       = "#D55E00",
+  "VP / No-Swap / No-Guess" = "#E69F00",
+  "VP / No-Swap / Guess"    = "#56B4E9",
+  "VP / Swap / Guess"       = "#0072B2"
+)
+
+p_traj_pp <- traj_pp_df %>%
+  filter(ModelID %in% focal_traj_ids, param != "pMem") %>%
+  mutate(PID_lbl = factor(pid_strip_map[PID], levels = pid_strip_levels)) %>%
+  ggplot(aes(x = setsize, y = median, colour = Model, fill = Model, linetype = Precision)) +
+  geom_ribbon(aes(ymin = low, ymax = high), alpha = 0.12, colour = NA) +
+  geom_line(linewidth = 0.78) +
+  geom_point(size = 1.7) +
+  facet_grid(param ~ PID_lbl, scales = "free_y") +
+  scale_x_continuous(breaks = 1:6) +
+  scale_colour_manual(values = focal_traj_pal) +
+  scale_fill_manual(values = focal_traj_pal) +
+  scale_linetype_manual(values = c("Fixed (EP)" = "dashed", "Variable (VP)" = "solid")) +
+  guides(colour = guide_legend(nrow = 2), fill = guide_legend(nrow = 2)) +
+  labs(
+    title    = "NS_E2 Per-Participant Parameter Trajectories Across Set Sizes 1–6 (EP vs. VP)",
+    subtitle = "Comparing EP/Swap/Guess (dashed orange) against VP models (solid) — ribbons show 95% credible intervals",
+    x = "Set size", y = "Posterior median", colour = NULL, fill = NULL, linetype = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom", legend.box = "vertical")
+
+print(p_traj_pp)
+save_fig(p_traj_pp, "05_parameter_trajectories_by_participant", width = 12.0, height = 7.6)
+
+# SS6 snapshot table for EP_Swap_Guess vs VP_Swap_Guess across all 6 participants
+ss6_snap <- traj_pp_df %>%
+  filter(setsize == 6L, ModelID %in% c("EP_Swap_Guess", "VP_NoSwap_Guess", "VP_Swap_Guess")) %>%
+  mutate(val_str = sprintf("%.3f [%.3f, %.3f]", median, low, high)) %>%
+  select(PID, Model, param, val_str) %>%
+  pivot_wider(names_from = param, values_from = val_str)
+
+knitr::kable(
+  ss6_snap,
+  caption = "Set Size 6 Posterior Medians [95% CrI] per Participant: EP / Swap / Guess vs. VP / No-Swap / Guess vs. VP / Swap / Guess"
+)
+```
+
+---
+
+## Part 4: Per-Participant Posterior Predictive Checks (Set Sizes 1 & 6)
+
+```{r ppc-per-participant, fig.width = 11.5, fig.height = 7.6}
+simulate_ppc_pp <- function(pid, mid, set_sizes_sim = c(1L, 6L), n_draws = n_ppc_draws) {
+  sp <- specs_by_pp[[pid]][[mid]]
+  dm <- do.call(rbind, mcmc_pp[[pid]][[mid]])
+  draw_idx <- unique(round(seq(1, nrow(dm), length.out = n_draws)))
+  mu_cols  <- paste0("mu[", seq_len(N_STIMULI), "]")
+
+  purrr::map_dfr(set_sizes_sim, function(k) {
+    blk <- p_bundles[[pid]]$ss_blocks[[k]]
+    errs_all <- vector("list", length(draw_idx))
+    for (ii in seq_along(draw_idx)) {
+      d_i   <- draw_idx[ii]
+      mu_v  <- dm[d_i, mu_cols]
+      sig_v <- dm[d_i, paste0("sigma[", k, "]")]
+      tau_v <- if (sp$is_vp) dm[d_i, "tau"] else 0.0
+      pg_v  <- if (sp$has_guess) dm[d_i, paste0("pGuess[", k, "]")] else 0.0
+      w_mem <- if (!sp$has_swap || k == 1L) (1.0 - pg_v) else dm[d_i, paste0("omega", k, "[", seq_len(k), "]")]
+      probs <- if (sp$has_guess) c(w_mem, pg_v) else w_mem
+      probs <- pmax(probs, 0.0); probs <- probs / sum(probs)
+
+      comp  <- sample.int(length(probs), size = blk$nTrials, replace = TRUE, prob = probs)
+      y_sim <- numeric(blk$nTrials)
+      is_g  <- sp$has_guess & (comp == length(probs))
+      if (any(is_g)) y_sim[is_g] <- runif(sum(is_g), 0, pi)
+      if (any(!is_g)) {
+        idx_m <- which(!is_g); n_m <- length(idx_m)
+        chosen_stim <- if (sp$has_swap) blk$s[cbind(idx_m, comp[idx_m])] else blk$s[idx_m, 1L]
+        if (sp$is_vp && tau_v > 0.0) {
+          shape_J <- 1.0 / (sig_v * sig_v * tau_v)
+          J_draw  <- rgamma(n_m, shape = shape_J, scale = tau_v)
+          sig_t   <- 1.0 / sqrt(pmax(J_draw, 1e-300))
+          eps     <- rnorm(n_m, 0.0, sig_t)
+          big     <- !is.finite(eps) | abs(eps) > 1e9 * pi
+          y_m     <- numeric(n_m)
+          if (any(big))  y_m[big]  <- runif(sum(big), 0, pi)
+          if (any(!big)) y_m[!big] <- (mu_v[chosen_stim[!big]] + eps[!big]) %% pi
+          y_sim[idx_m] <- y_m
+        } else {
+          y_sim[idx_m] <- (mu_v[chosen_stim] + rnorm(n_m, 0.0, sig_v)) %% pi
+        }
+      }
+      err_rad <- atan2(sin(2 * (y_sim - blk$target_rad)), cos(2 * (y_sim - blk$target_rad))) / 2
+      errs_all[[ii]] <- err_rad * 180 / pi
+    }
+    tibble(
+      PID       = pid,
+      ModelID   = mid,
+      Model     = sp$short_label,
+      Precision = sp$precision,
+      setsize   = k,
+      error_deg = unlist(errs_all, use.names = FALSE)
+    )
+  })
+}
+
+ppc_models_pp <- c("EP_Swap_Guess", "VP_NoSwap_NoGuess", "VP_NoSwap_Guess", "VP_Swap_Guess")
+ppc_pp_df <- purrr::map_dfr(pids, function(pid) {
+  purrr::map_dfr(ppc_models_pp, ~ simulate_ppc_pp(pid, .x, set_sizes_sim = c(1L, 6L)))
+})
+emp_pp_ss16 <- purrr::map_dfr(pids, function(pid) {
+  purrr::map_dfr(c(1L, 6L), function(k) {
+    tibble(PID = pid, setsize = k, error_deg = p_bundles[[pid]]$ss_blocks[[k]]$error_deg)
+  })
+})
+
+ppc_moment_fn <- function(err_vec) {
+  rad2 <- err_vec * pi / 90
+  R    <- sqrt(mean(cos(rad2))^2 + mean(sin(rad2))^2)
+  tibble(
+    CircSD_deg  = sqrt(-2 * log(max(R, 1e-12))) * 90 / pi,
+    Peak_lt5deg = mean(abs(err_vec) < 5.0),
+    Tail_gt45   = mean(abs(err_vec) > 45.0)
+  )
+}
+
+ppc_mom_pp <- bind_rows(
+  emp_pp_ss16 %>% group_by(PID, setsize) %>% summarise(ppc_moment_fn(error_deg), .groups = "drop") %>% mutate(Model = "Empirical Data"),
+  ppc_pp_df   %>% group_by(PID, Model, setsize) %>% summarise(ppc_moment_fn(error_deg), .groups = "drop")
+) %>%
+  pivot_wider(names_from = setsize, values_from = c(CircSD_deg, Peak_lt5deg, Tail_gt45), names_sep = "_SS")
+readr::write_csv(ppc_mom_pp, file.path(tab_dir, "09_ppc_moments_per_participant.csv"))
+
+knitr::kable(
+  ppc_mom_pp %>% mutate(across(-c(PID, Model), ~ round(.x, 3))),
+  caption = "Per-Participant Posterior Predictive Moments at Set Sizes 1 and 6 (Empirical vs. EP and VP Models)"
+)
+
+# Figure 6A: Set Size 6 linear PPC per participant
+p_ppc_ss6_lin <- ggplot() +
+  geom_histogram(
+    data = emp_pp_ss16 %>% filter(setsize == 6L) %>% mutate(PID_lbl = factor(pid_strip_map[PID], levels = pid_strip_levels)),
+    aes(x = error_deg, y = after_stat(density)),
+    bins = 45, fill = "grey82", colour = "grey70", linewidth = 0.18
+  ) +
+  geom_density(
+    data = ppc_pp_df %>% filter(setsize == 6L) %>% mutate(PID_lbl = factor(pid_strip_map[PID], levels = pid_strip_levels)),
+    aes(x = error_deg, colour = Model, linetype = Precision),
+    linewidth = 0.8, adjust = 1.08, key_glyph = "path"
+  ) +
+  facet_wrap(~ PID_lbl, ncol = 3, scales = "free_y") +
+  scale_x_continuous(limits = c(-90, 90), breaks = c(-90, -45, 0, 45, 90)) +
+  scale_colour_manual(values = focal_traj_pal) +
+  scale_linetype_manual(values = c("Fixed (EP)" = "dashed", "Variable (VP)" = "solid")) +
+  guides(colour = guide_legend(nrow = 2)) +
+  labs(
+    title    = "NS_E2 Per-Participant Posterior Predictive Check at Set Size 6 (Linear Density)",
+    subtitle = "Grey histograms: empirical individual errors (500 trials/subject at SS6) | Curves: exact generative PPCs",
+    x = "Signed reproduction error (deg)", y = "Density", colour = NULL, linetype = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom", legend.box = "vertical")
+
+print(p_ppc_ss6_lin)
+save_fig(p_ppc_ss6_lin, "06_ppc_ss6_linear_by_participant", width = 11.2, height = 6.6)
+
+# Figure 6B: Set Size 6 log10-density tail diagnostic per participant (binned empirical points)
+emp_ss6_log_bins <- purrr::map_dfr(pids, function(pid) {
+  ev <- p_bundles[[pid]]$ss_blocks$ss6$error_deg
+  h  <- hist(ev, breaks = seq(-90, 90, by = 6), plot = FALSE)
+  tibble(PID = pid, mid = h$mids, dens = h$density) %>% filter(dens > 0)
+})
+
+p_ppc_ss6_log <- ggplot() +
+  geom_point(
+    data = emp_ss6_log_bins %>% mutate(PID_lbl = factor(pid_strip_map[PID], levels = pid_strip_levels)),
+    aes(x = mid, y = dens),
+    colour = "grey35", fill = "grey75", shape = 21, size = 1.7, alpha = 0.85
+  ) +
+  geom_density(
+    data = ppc_pp_df %>% filter(setsize == 6L) %>% mutate(PID_lbl = factor(pid_strip_map[PID], levels = pid_strip_levels)),
+    aes(x = error_deg, colour = Model, linetype = Precision),
+    linewidth = 0.8, adjust = 1.15, key_glyph = "path"
+  ) +
+  facet_wrap(~ PID_lbl, ncol = 3) +
+  scale_x_continuous(limits = c(-90, 90), breaks = c(-90, -45, 0, 45, 90)) +
+  scale_y_log10() +
+  coord_cartesian(ylim = c(2e-4, 0.06)) +
+  scale_colour_manual(values = focal_traj_pal) +
+  scale_linetype_manual(values = c("Fixed (EP)" = "dashed", "Variable (VP)" = "solid")) +
+  guides(colour = guide_legend(nrow = 2)) +
+  labs(
+    title    = "NS_E2 Per-Participant Set Size 6 Log-Density Tail Diagnostic (EP vs. VP)",
+    subtitle = "Grey circles: empirical 6-deg binned densities | Curves: exact generative PPC densities (log10 y-axis)",
+    x = "Signed reproduction error (deg)", y = "Density (log10 scale)", colour = NULL, linetype = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom", legend.box = "vertical")
+
+print(p_ppc_ss6_log)
+save_fig(p_ppc_ss6_log, "06b_ppc_ss6_log_tails_by_participant", width = 11.2, height = 6.6)
+```
+
+---
+
+## Part 5: Individual Representational Geometry ($\mu_{s, 1:72}$) & Invariance
+
+```{r geometry-per-participant, fig.width = 11.5, fig.height = 7.4}
+geom_pp_all <- purrr::map_dfr(pids, function(pid) {
+  purrr::map_dfr(model_ids, function(mid) {
+    sp <- specs_by_pp[[pid]][[mid]]
+    summarize_mu_geometry(mcmc_pp[[pid]][[mid]], sp$short_label) %>%
+      mutate(PID = pid, ModelID = mid, Precision = sp$precision)
+  })
+})
+
+geom_pooled_ref <- summarize_mu_geometry(mcmc_pooled$VP_Swap_Guess, "Pooled (VP / Swap / Guess)")
+
+a4_pp_tbl <- purrr::map_dfr(pids, function(pid) {
+  purrr::map_dfr(model_ids, function(mid) {
+    compute_cardinal_sin4_summary(mcmc_pp[[pid]][[mid]], specs_by_pp[[pid]][[mid]]$short_label) %>%
+      mutate(PID = pid, ModelID = mid) %>%
+      select(PID, Model, ModelID, everything())
+  })
+})
+readr::write_csv(a4_pp_tbl, file.path(tab_dir, "10_geometry_metrics_per_participant.csv"))
+
+# Within-participant model invariance across all 8 models (and across the 4 VP models)
+invar_pp_tbl <- purrr::map_dfr(pids, function(pid) {
+  mu_l <- lapply(model_ids, function(mid) {
+    geom_pp_all %>% filter(PID == pid, ModelID == mid) %>% arrange(idx) %>% pull(mean)
+  })
+  names(mu_l) <- model_ids
+  rms_all <- outer(seq_along(model_ids), seq_along(model_ids), Vectorize(function(i, j) aligned_circ_rmsd_deg(mu_l[[i]], mu_l[[j]])))
+  cor_all <- outer(seq_along(model_ids), seq_along(model_ids), Vectorize(function(i, j) warp_correlation(mu_l[[i]], mu_l[[j]])))
+  vp_idx  <- which(model_ids %in% vp_ids)
+  rms_vp  <- rms_all[vp_idx, vp_idx]
+  cor_vp  <- cor_all[vp_idx, vp_idx]
+  a4_win  <- a4_pp_tbl %>% filter(PID == pid, ModelID == winner_by_pid[[pid]])
+  a4_ep   <- a4_pp_tbl %>% filter(PID == pid, ModelID == "EP_Swap_Guess")
+  tibble(
+    PID               = pid,
+    Winner            = specs_by_pp[[pid]][[winner_by_pid[[pid]]]]$short_label,
+    a4_Winner_deg     = sprintf("%+.2f [%+.2f, %+.2f]", a4_win$a4_sin4_Mean, a4_win$a4_sin4_Lo, a4_win$a4_sin4_Hi),
+    a4_EP_SG_deg      = sprintf("%+.2f [%+.2f, %+.2f]", a4_ep$a4_sin4_Mean, a4_ep$a4_sin4_Lo, a4_ep$a4_sin4_Hi),
+    Max_RMSD_All8_deg = max(rms_all),
+    Min_r_All8        = min(cor_all),
+    Max_RMSD_VP4_deg  = max(rms_vp),
+    Min_r_VP4         = min(cor_vp),
+    RMSD_VP_vs_EP_SG  = aligned_circ_rmsd_deg(mu_l[["VP_Swap_Guess"]], mu_l[["EP_Swap_Guess"]])
+  )
+})
+
+knitr::kable(
+  invar_pp_tbl %>% mutate(across(c(Max_RMSD_All8_deg, Max_RMSD_VP4_deg, RMSD_VP_vs_EP_SG), ~ round(.x, 2)),
+                          across(c(Min_r_All8, Min_r_VP4), ~ round(.x, 4))),
+  caption = "Within-Participant Representational Geometry Invariance Across All 8 Models and Cardinal Repulsion Amplitude a4"
+)
+
+# Between-participant (6 subjects + Pooled) pairwise RMSD & warping correlation (using VP / Swap / Guess)
+mu_between <- c(
+  lapply(pids, function(pid) geom_pp_all %>% filter(PID == pid, ModelID == "VP_Swap_Guess") %>% arrange(idx) %>% pull(mean)),
+  list(geom_pooled_ref %>% arrange(idx) %>% pull(mean))
+)
+between_names <- c(pids, "POOLED")
+names(mu_between) <- between_names
+
+rmsd_between <- matrix(0.0, length(between_names), length(between_names), dimnames = list(between_names, between_names))
+corr_between <- matrix(1.0, length(between_names), length(between_names), dimnames = list(between_names, between_names))
+for (i in seq_along(between_names)) {
+  for (j in seq_along(between_names)) {
+    rmsd_between[i, j] <- aligned_circ_rmsd_deg(mu_between[[i]], mu_between[[j]])
+    corr_between[i, j] <- warp_correlation(mu_between[[i]], mu_between[[j]])
+  }
+}
+
+knitr::kable(
+  round(rmsd_between, 2),
+  caption = "Between-Participant SO(2)-Aligned Circular RMSD (deg) Under Encompassing Model (VP / Swap / Guess)"
+)
+
+knitr::kable(
+  round(corr_between, 3),
+  caption = "Between-Participant Orientation Warping Correlation (r) Under Encompassing Model (VP / Swap / Guess)"
+)
+
+# Figure 7: Individual orientation warping profiles (EP vs VP vs Pooled reference)
+pool_overlay <- purrr::map_dfr(pids, function(pid) {
+  geom_pooled_ref %>% mutate(PID = pid, PID_lbl = factor(pid_strip_map[pid], levels = pid_strip_levels))
+})
+
+p_warp_pp <- ggplot() +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_vline(xintercept = c(0, 45, 90, 135), linetype = "dotted", colour = "grey80") +
+  geom_line(data = pool_overlay, aes(x = phys_deg, y = warp_deg),
+            colour = "grey45", linetype = "dotted", linewidth = 0.75) +
+  geom_line(
+    data = geom_pp_all %>%
+      filter(ModelID %in% c("EP_Swap_Guess", "VP_NoSwap_Guess", "VP_Swap_Guess")) %>%
+      mutate(PID_lbl = factor(pid_strip_map[PID], levels = pid_strip_levels)),
+    aes(x = phys_deg, y = warp_deg, colour = Model, linetype = Precision), linewidth = 0.78, alpha = 0.92
+  ) +
+  facet_wrap(~ PID_lbl, ncol = 2) +
+  scale_x_continuous(breaks = seq(0, 180, by = 30)) +
+  scale_colour_manual(values = focal_traj_pal) +
+  scale_linetype_manual(values = c("Fixed (EP)" = "dashed", "Variable (VP)" = "solid")) +
+  labs(
+    title    = "NS_E2 Per-Participant Orientation Geometry Warping: Individual Curves vs. Pooled Group Reference",
+    subtitle = "Dotted grey: pooled group curve | Dashed orange: EP/Swap/Guess | Solid blue: VP models",
+    x = "Physical orientation (deg)", y = "Psychological shift \u0394\u03bc (deg)", colour = NULL, linetype = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom", legend.box = "vertical")
+
+print(p_warp_pp)
+save_fig(p_warp_pp, "07_geometry_warping_by_participant", width = 11.2, height = 7.4)
+```
+
+---
+
+## Executive Summary of Per-Participant 2 × 2 × 2 Findings
+
+```{r executive-summary-print, echo = FALSE}
+cat("1. Per-Participant Winning Models & Best-VP vs. Best-EP Paired PSIS-LOO:\n")
+for (i in seq_len(nrow(winners_summary_tbl))) {
+  r <- winners_summary_tbl[i, ]
+  cat(sprintf("   %-3s | Winner: %-24s | Best VP - Best EP = %+7.2f +/- %5.2f (z = %+5.2f)\n",
+              r$PID, r$Winner, r$Best_VP_vs_Best_EP, r$SE_VP_vs_EP, r$z_VP_vs_EP))
+}
+
+cat(sprintf("\n2. Group-Aggregated Independent-Participant Model Ranking (Sum over %d Participants, %s Trials):\n",
+            length(pids), scales::comma(dobj_pooled$nTrials_total)))
+for (i in seq_len(nrow(indep_vs_pooled_tbl))) {
+  r <- indep_vs_pooled_tbl[i, ]
+  cat(sprintf("   #%d %-24s | Indep ELPD = %8.2f (dELPD = %+8.2f +/- %5.2f) | Pooled ELPD = %8.2f | Gain = %+7.2f\n",
+              i, r$Model, r$Indep_ELPD_Sum, r$Indep_dELPD_Best, r$Indep_SE_diff, r$Pooled_ELPD, r$Gain_Indep_m_Pool))
+}
+
+cat("\n3. VP - EP Advantage Decomposition (Pooled vs. Summed Independent Participants):\n")
+for (i in seq_len(nrow(vp_ep_decomp_tbl))) {
+  r <- vp_ep_decomp_tbl[i, ]
+  cat(sprintf("   %-20s | Pooled: %+8.2f (z=%+5.2f) | Indep Sum: %+8.2f (z=%+5.2f) | Within-Subj Share: %5.1f%%\n",
+              r$Stratum, r$Pooled_VP_m_EP, r$Pooled_z, r$Indep_VP_m_EP, r$Indep_z, r$Pct_Within_Subj))
+}
+
+cat(sprintf("\n4. Group-Aggregated Matched Edge Contrasts (Summed Across %d Participants):\n", length(pids)))
+for (i in seq_len(nrow(edge_group_tbl))) {
+  r <- edge_group_tbl[i, ]
+  cat(sprintf("   %-28s | %-18s: %+8.2f +/- %5.2f (z = %+6.2f) | >0: %d/%d, z>2: %d/%d\n",
+              r$Factor, r$Stratum, r$Sum_dELPD, r$Combined_SE, r$Group_z, r$N_pos, length(pids), r$N_z_gt_2, length(pids)))
+}
+```

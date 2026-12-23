@@ -1,0 +1,116 @@
+# 1-D Orientation Working Memory Full Encompassing Model (VP x Swap x Guess)
+# on [0, pi) across Set Sizes 1 to 6 (`jags-circmix::dcircmix_vp`)
+#
+# Precision J = 1 / sigma_t^2 ~ Gamma(mean = 1 / sigma[k]^2, scale = tau) with shared tau across
+# set sizes, analytically marginalized to exact wrapped Student-t mixture over target + similarity-
+# ordered non-targets + exact 1/pi uniform guess.
+# Encompasses all 7 remaining models of the 2 x 2 x 2 factorial cube as strictly prior-compatible
+# nested boundary submodels (tau = 0, pSwap = 0, and/or pGuess = 0).
+
+data {
+  pi <- 3.141592653589793
+}
+
+model {
+  # Identifiability constraints: rotation at mu[1] = 0, reflection at quadrature q_idx (pi/4 = 45 deg)
+  mu[1] <- 0
+  for (j in 2:(q_idx - 1)) {
+    mu_raw[j] ~ dunif(muTruth[j] - pi / 2, muTruth[j] + pi / 2)
+    mu[j] <- mu_raw[j] - pi * round((mu_raw[j] - pi / 2) / pi)
+  }
+  mu_raw[q_idx] ~ dunif(0, pi / 2)
+  mu[q_idx] <- mu_raw[q_idx]
+  for (j in (q_idx + 1):nStimuli) {
+    mu_raw[j] ~ dunif(muTruth[j] - pi / 2, muTruth[j] + pi / 2)
+    mu[j] <- mu_raw[j] - pi * round((mu_raw[j] - pi / 2) / pi)
+  }
+
+  # Set-size-specific characteristic SD (sigma[k] = 1/sqrt(J_bar[k])) and shared Gamma scale tau
+  for (k in 1:6) {
+    sigma[k] ~ dunif(0.001, pi)
+  }
+  # Weakly informative half-Cauchy(scale = 50 rad^-2) prior on tau (positive density at tau = 0)
+  tau ~ dt(0, 0.0004, 1) T(0, )
+
+  # Set Size 1: target + exact uniform guess (pSwap[1] = 0)
+  pComp1 ~ ddirch(c(1, 1))
+  omega1[1] <- pComp1[1]
+  omega1[2] <- pComp1[2]
+  pMem[1]   <- pComp1[1]
+  pSwap[1]  <- 0
+  pGuess[1] <- pComp1[2]
+
+  # Set Size 2: target + 1 non-target + exact uniform guess
+  pComp2 ~ ddirch(c(1, 1, 1))
+  omega2[1] <- pComp2[1]
+  omega2[2] <- pComp2[2]
+  omega2[3] <- pComp2[3]
+  pMem[2]   <- pComp2[1]
+  pSwap[2]  <- pComp2[2]
+  pGuess[2] <- pComp2[3]
+
+  # Set Size 3: target + 2 similarity-ordered non-targets + exact uniform guess
+  pComp3 ~ ddirch(c(1, 1, 1))
+  wSwap3 ~ ddirch(rep(1, 2))
+  omega3[1] <- pComp3[1]
+  for (m in 1:2) { omega3[m + 1] <- pComp3[2] * wSwap3[m] }
+  omega3[4] <- pComp3[3]
+  pMem[3]   <- pComp3[1]
+  pSwap[3]  <- pComp3[2]
+  pGuess[3] <- pComp3[3]
+
+  # Set Size 4: target + 3 similarity-ordered non-targets + exact uniform guess
+  pComp4 ~ ddirch(c(1, 1, 1))
+  wSwap4 ~ ddirch(rep(1, 3))
+  omega4[1] <- pComp4[1]
+  for (m in 1:3) { omega4[m + 1] <- pComp4[2] * wSwap4[m] }
+  omega4[5] <- pComp4[3]
+  pMem[4]   <- pComp4[1]
+  pSwap[4]  <- pComp4[2]
+  pGuess[4] <- pComp4[3]
+
+  # Set Size 5: target + 4 similarity-ordered non-targets + exact uniform guess
+  pComp5 ~ ddirch(c(1, 1, 1))
+  wSwap5 ~ ddirch(rep(1, 4))
+  omega5[1] <- pComp5[1]
+  for (m in 1:4) { omega5[m + 1] <- pComp5[2] * wSwap5[m] }
+  omega5[6] <- pComp5[3]
+  pMem[5]   <- pComp5[1]
+  pSwap[5]  <- pComp5[2]
+  pGuess[5] <- pComp5[3]
+
+  # Set Size 6: target + 5 similarity-ordered non-targets + exact uniform guess
+  pComp6 ~ ddirch(c(1, 1, 1))
+  wSwap6 ~ ddirch(rep(1, 5))
+  omega6[1] <- pComp6[1]
+  for (m in 1:5) { omega6[m + 1] <- pComp6[2] * wSwap6[m] }
+  omega6[7] <- pComp6[3]
+  pMem[6]   <- pComp6[1]
+  pSwap[6]  <- pComp6[2]
+  pGuess[6] <- pComp6[3]
+
+  # Set-size-blocked exact wrapped Student-t + 1/pi uniform guess loops
+  for (t in 1:n1) {
+    y1[t] ~ dcircmix_vp(mu[s1[t]], sigma[1], tau, pMem[1], pGuess[1], pi)
+  }
+  for (t in 1:n2) {
+    for (m in 1:2) { mu_t2[t, m] <- mu[s2[t, m]] }
+    y2[t] ~ dcircmix_vp(mu_t2[t, 1:2], sigma[2], tau, omega2[1:2], pGuess[2], pi)
+  }
+  for (t in 1:n3) {
+    for (m in 1:3) { mu_t3[t, m] <- mu[s3[t, m]] }
+    y3[t] ~ dcircmix_vp(mu_t3[t, 1:3], sigma[3], tau, omega3[1:3], pGuess[3], pi)
+  }
+  for (t in 1:n4) {
+    for (m in 1:4) { mu_t4[t, m] <- mu[s4[t, m]] }
+    y4[t] ~ dcircmix_vp(mu_t4[t, 1:4], sigma[4], tau, omega4[1:4], pGuess[4], pi)
+  }
+  for (t in 1:n5) {
+    for (m in 1:5) { mu_t5[t, m] <- mu[s5[t, m]] }
+    y5[t] ~ dcircmix_vp(mu_t5[t, 1:5], sigma[5], tau, omega5[1:5], pGuess[5], pi)
+  }
+  for (t in 1:n6) {
+    for (m in 1:6) { mu_t6[t, m] <- mu[s6[t, m]] }
+    y6[t] ~ dcircmix_vp(mu_t6[t, 1:6], sigma[6], tau, omega6[1:6], pGuess[6], pi)
+  }
+}

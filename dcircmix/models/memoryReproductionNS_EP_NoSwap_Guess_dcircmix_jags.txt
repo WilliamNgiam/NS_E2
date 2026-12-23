@@ -1,0 +1,37 @@
+# 1-D Orientation Working Memory Fixed-Precision 2-Component Mixture Model (EP x No-Swap x Guess)
+# on [0, pi) across Set Sizes 1 to 6 (Zhang & Luck, 2008; Custom C++ module `jags-circmix::dcircmix`)
+#
+# Strictly prior-compatible nested submodel of the 2 x 2 x 2 factorial cube:
+#   tau = 0, pSwap[1:6] = 0, (pMem[k], pGuess[k]) ~ Dirichlet(1, 1) for k = 1..6.
+
+data {
+  pi <- 3.141592653589793
+}
+
+model {
+  # Identifiability constraints: rotation at mu[1] = 0, reflection at quadrature q_idx (pi/4 = 45 deg)
+  mu[1] <- 0
+  for (j in 2:(q_idx - 1)) {
+    mu_raw[j] ~ dunif(muTruth[j] - pi / 2, muTruth[j] + pi / 2)
+    mu[j] <- mu_raw[j] - pi * round((mu_raw[j] - pi / 2) / pi)
+  }
+  mu_raw[q_idx] ~ dunif(0, pi / 2)
+  mu[q_idx] <- mu_raw[q_idx]
+  for (j in (q_idx + 1):nStimuli) {
+    mu_raw[j] ~ dunif(muTruth[j] - pi / 2, muTruth[j] + pi / 2)
+    mu[j] <- mu_raw[j] - pi * round((mu_raw[j] - pi / 2) / pi)
+  }
+
+  # Set-size-specific fixed circular memory noise SD and Target vs. Uniform Guess weights
+  for (k in 1:6) {
+    sigma[k] ~ dunif(0.001, pi)
+    pComp[k, 1:2] ~ ddirch(c(1, 1))
+    pMem[k]   <- pComp[k, 1]
+    pGuess[k] <- pComp[k, 2]
+  }
+
+  # Target + exact 1/pi uniform guess likelihood across all trials
+  for (t in 1:nTrials) {
+    y[t] ~ dcircmix(mu[s[t, 1]], sigma[setSize[t]], pMem[setSize[t]], pGuess[setSize[t]], pi)
+  }
+}
